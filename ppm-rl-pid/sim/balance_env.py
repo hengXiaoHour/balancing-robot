@@ -180,16 +180,18 @@ class BalanceEnv:
             reward += (
                 1.0 * self.cfg.pid_dt
                 - 4.0 * self.theta ** 2 * self.cfg.pid_dt
-                - 0.05 * self.x ** 2 * self.cfg.pid_dt
-                - 0.01 * self.x_dot ** 2 * self.cfg.pid_dt
+                - 0.5 * self.x ** 2 * self.cfg.pid_dt
+                - 0.05 * self.x_dot ** 2 * self.cfg.pid_dt
             )
             if abs(self.theta) > self.cfg.max_tilt_rad or abs(self.x) > self.cfg.max_position_m:
                 done = True
                 reward -= 1.0
                 break
 
-        # small penalty for jerky gain changes
-        reward -= 0.01 * float(np.sum((np.array(gains) - prev_gains) ** 2))
+        # small penalty for jerky gain changes (normalized by gain range so it
+        # cannot dwarf the alive bonus at large kp values)
+        ranges = np.array([hi - lo for lo, hi in self.cfg.gain_ranges])
+        reward -= 0.01 * float(np.sum(((gains - prev_gains) / ranges) ** 2))
 
         self.t += self.cfg.rl_step_dt
         self.steps += 1

@@ -17,6 +17,13 @@ ppm-rl-pid/
 │   ├── baseline_search.py random-search / GA PID tuning baseline
 │   ├── eval_sim.py        evaluate a fixed gain set across episodes
 │   └── gym_wrapper.py     Gymnasium wrapper for stable-baselines3
+├── notebooks/
+│   └── results_showcase.ipynb  professor-style notebook: training curves, controller
+│                              comparison, tilt response, epoch study
+├── tools/
+│   └── render_video.py    render episodes to MP4 for slides
+├── gazebo/                Gazebo Harmonic scene (runs via the Podman image) - the 3D
+│                          robot loads and drives; balancing controller still WIP
 └── results/               generated metrics (baseline_gains.json, ppo_history.csv, ...)
 ```
 

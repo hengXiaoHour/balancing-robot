@@ -47,6 +47,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-envs", type=int, default=4, help="parallel environments")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--lr", type=float, default=3e-4, help="learning rate")
+    parser.add_argument("--ent-coef", type=float, default=0.01,
+                        help="entropy bonus (raise it to keep exploring)")
     parser.add_argument("--out-dir", default="models/ppo", help="where to save the model")
     parser.add_argument(
         "--log-csv", default="results/ppo_history.csv", help="per-iteration metrics CSV"
@@ -186,7 +188,7 @@ def main() -> None:
         batch_size=256,
         gamma=0.99,
         gae_lambda=0.95,
-        ent_coef=0.01,
+        ent_coef=args.ent_coef,
         learning_rate=args.lr,
         policy_kwargs=dict(net_arch=[64, 64]),
         device=device,
