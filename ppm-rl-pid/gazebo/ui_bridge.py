@@ -103,6 +103,15 @@ class BridgeState:
     def set_armed(self, armed: bool) -> None:
         self.armed = bool(armed)
 
+    def _send_reset(self) -> None:
+        """Ask gz_io to reset the Gazebo world (robot back to the origin, upright)."""
+        print(f"[bridge] sending world reset (stream={self.gz_stream is not None})", flush=True)
+        if self.gz_stream is not None:
+            try:
+                self.gz_stream.write(json.dumps({"reset": True}).encode() + b"\n")
+            except tornado.iostream.StreamClosedError:
+                self.gz_stream = None
+
     def handle_ui(self, data: dict) -> list:
         """Apply one UI frame; returns reply frames (console / state)."""
         replies = []
@@ -119,8 +128,13 @@ class BridgeState:
             pass
         if "arm" in data:
             arm = data["arm"]
-            self.set_armed(arm is True or arm in (1, "true", "1"))
+            new_armed = arm is True or arm in (1, "true", "1")
+            if self.armed and not new_armed:
+                self._send_reset()  # disarm = robot back to the middle, upright
+            self.set_armed(new_armed)
         if "reboot" in data:
+            if self.armed:
+                self._send_reset()
             self.set_armed(False)
             replies.append({"console": "[INFO] Gazebo bridge: reboot -> disarmed (no restart)"})
         if "cli" in data:

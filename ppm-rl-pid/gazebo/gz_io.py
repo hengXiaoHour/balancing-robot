@@ -19,6 +19,7 @@ Pure stdlib + gz bindings only.
 import json
 import math
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -64,6 +65,22 @@ class GzIo:
             self._xdot = msg.twist.linear.x
 
     # ------------------------------------------------------------- tcp io
+    def _reset_world(self) -> None:
+        """Reset the Gazebo world: robot back to the origin, upright, at rest."""
+        try:
+            res = subprocess.run(
+                ["gz", "service", "-s", "/world/balance/control",
+                 "--reqtype", "gz.msgs.WorldControl",
+                 "--reptype", "gz.msgs.Boolean",
+                 "--timeout", "500",
+                 "--req", "reset { all: true }"],
+                capture_output=True, timeout=5,
+            )
+            print(f"[gz_io] world reset rc={res.returncode} out={res.stdout.strip()!r} "
+                  f"err={res.stderr.strip()!r}", flush=True)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"[gz_io] world reset failed: {exc}", flush=True)
+
     def _publish_command(self, line: bytes) -> None:
         line = line.strip()
         if not line:
@@ -72,7 +89,12 @@ class GzIo:
             msg = json.loads(line)
         except ValueError:
             return
-        if not isinstance(msg, dict) or "cmd_vel" not in msg:
+        if not isinstance(msg, dict):
+            return
+        if msg.get("reset"):
+            self._reset_world()
+            return
+        if "cmd_vel" not in msg:
             return
         twist = Twist()
         twist.linear.x = float(msg["cmd_vel"])
