@@ -37,6 +37,7 @@ from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from sim.gym_wrapper import BalanceGymEnv
+from sim.balance_env import teeterbot_params
 
 
 def parse_args() -> argparse.Namespace:
@@ -49,6 +50,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=3e-4, help="learning rate")
     parser.add_argument("--ent-coef", type=float, default=0.01,
                         help="entropy bonus (raise it to keep exploring)")
+    parser.add_argument("--robot", choices=["balance", "teeterbot"], default="balance",
+                        help="plant: our small robot or the Gazebo TeeterBot")
+    parser.add_argument("--gain-penalty", type=float, default=0.0,
+                        help="reward penalty on normalized gain magnitude "
+                             "(keeps PPO off the range boundary)")
     parser.add_argument("--out-dir", default="models/ppo", help="where to save the model")
     parser.add_argument(
         "--log-csv", default="results/ppo_history.csv", help="per-iteration metrics CSV"
@@ -174,10 +180,22 @@ def main() -> None:
     print(f"device: {device}")
     set_global_seed(args.seed)
 
+    if args.robot == "teeterbot":
+        from sim.balance_env import SimConfig
+        # Ranges sized so the good region is interior (the first run collapsed
+        # onto the upper boundary of the wide ranges and stopped adapting).
+        env_kwargs = {
+            "robot": teeterbot_params(),
+            "cfg": SimConfig(gain_ranges=((0.0, 25.0), (0.0, 2.0), (0.0, 5.0)),
+                             gain_penalty=args.gain_penalty),
+        }
+    else:
+        env_kwargs = {}
     vec_env = make_vec_env(
         BalanceGymEnv,
         n_envs=args.n_envs,
         seed=args.seed,
+        env_kwargs=env_kwargs,
         vec_env_cls=DummyVecEnv,
     )
 
@@ -205,7 +223,8 @@ def main() -> None:
     print(f"saved policy to {model_path}.zip")
 
     # Deterministic evaluation: the gains the policy actually settles on.
-    eval_env = BalanceGymEnv(render_mode=None if args.render == "none" else "human")
+    eval_env = BalanceGymEnv(
+        render_mode=None if args.render == "none" else "human", **env_kwargs)
     gains = evaluate_gains(model, eval_env, n_episodes=10, seed=args.seed + 10_000)
     # Keep the gains file next to the history CSV: results/ppo_best_gains.json by default.
     gains_path = os.path.join(os.path.dirname(args.log_csv), "ppo_best_gains.json")

@@ -46,6 +46,7 @@ MAX_STICK_PITCH = 15.0   # deg - matches the UI's maxAngle cap
 MAX_SPEED = float(os.environ.get("BAL_VMAX", "1.5"))     # m/s at full stick
 LEAN_KV = float(os.environ.get("BAL_LEANKV", "4.0"))     # deg of lean per m/s of speed error
 MAX_LEAN = float(os.environ.get("BAL_MAXLEAN", "8.0"))   # deg - lean setpoint clamp
+KI_BASE = float(os.environ.get("BAL_KI", "0.03"))        # m/s per deg*s, NN integral baseline
 MAX_STICK_YAW = 200.0    # deg/s - matches the UI's yawRate cap
 PID_INTERVAL_MS = 20     # 50 Hz
 TELEMETRY_INTERVAL_MS = 100  # 10 Hz, same as the firmware's TELEMETRY_INTERVAL
@@ -91,14 +92,22 @@ class GainPolicy:
         self.scale = scale
 
     def gains(self, pitch_deg: float, rate_dps: float) -> tuple[float, float, float]:
-        """(kp, ki, kd) in this bridge's PID units."""
+        """(kp, ki, kd) in the network's raw gain units."""
         x = (pitch_deg * math.pi / 180.0, rate_dps * math.pi / 180.0)
         xn = [(v - mu) / sd for v, mu, sd in zip(x, self.x_mu, self.x_sd)]
         with self.torch.no_grad():
             y = self.net(self.torch.tensor([xn], dtype=self.torch.float32)).numpy()[0]
         gains = y * self.y_sd + self.y_mu
-        return (float(gains[0]) * self.scale, float(gains[1]) * self.scale,
-                float(gains[2]) * self.scale)
+        return (float(gains[0]), float(gains[1]), float(gains[2]))
+
+    def multipliers(self, pitch_deg: float, rate_dps: float) -> tuple[float, float, float]:
+        """Gain multipliers relative to the net's mean output (1.0 = baseline).
+
+        Anchoring to the mean keeps the hand-tuned baseline exact at neutral
+        state, so no sim->bridge unit calibration is needed.
+        """
+        gains = self.gains(pitch_deg, rate_dps)
+        return tuple(g / mu if mu else 1.0 for g, mu in zip(gains, self.y_mu))
 
 
 class BridgeState:
@@ -235,7 +244,8 @@ class BridgeState:
         # Same effective sign as the firmware: pidOutput = -(setpoint - pitch)
         error = self.pitch - lean_sp
         if self.policy is not None:
-            kp, ki, kd = self.policy.gains(self.pitch, self.rate)
+            mult = self.policy.multipliers(self.pitch, self.rate)
+            kp, ki, kd = KP * mult[0], KI_BASE * mult[1], KD * mult[2]
         else:
             kp, ki, kd = KP, 0.0, KD
         self.integral = clamp(self.integral + error * dt, -50.0, 50.0)

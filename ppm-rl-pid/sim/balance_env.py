@@ -32,6 +32,20 @@ class RobotParams:
     control_delay_steps: int = 1    # 1 kHz steps of actuation delay
 
 
+def teeterbot_params() -> RobotParams:
+    """TeeterBot (github.com/robustify/teeterbot, BSD-2) from gazebo/models.
+
+    Wheels r=0.2 m, 2 x 1 kg; body 10 kg with its COM 0.39 m above the axle
+    (link at z=0.6, axle at z=0.21) and iyy=0.6083. DiffDrive allows 20 m/s^2,
+    i.e. ~240 N on 12 kg at full command.
+    """
+    return RobotParams(
+        body_mass=10.0, base_mass=2.0, com_length=0.39, inertia=0.6083,
+        wheel_radius=0.2, cart_friction=0.5, angle_damping=0.2,
+        motor_force_gain=240.0,
+    )
+
+
 @dataclass
 class SimConfig:
     """Simulation / episode settings."""
@@ -47,6 +61,10 @@ class SimConfig:
     gain_ranges: tuple[tuple[float, float], ...] = field(
         default_factory=lambda: ((0.0, 40.0), (0.0, 5.0), (0.0, 20.0))
     )
+    # Reward penalty on normalized gain magnitude. The alive bonus saturates
+    # for any gains that balance, so without it PPO parks on a range boundary
+    # instead of picking interior, state-dependent gains.
+    gain_penalty: float = 0.0
 
 
 class PID:
@@ -192,6 +210,8 @@ class BalanceEnv:
         # cannot dwarf the alive bonus at large kp values)
         ranges = np.array([hi - lo for lo, hi in self.cfg.gain_ranges])
         reward -= 0.01 * float(np.sum(((gains - prev_gains) / ranges) ** 2))
+        if self.cfg.gain_penalty:
+            reward -= self.cfg.gain_penalty * float(np.sum((gains / ranges) ** 2))
 
         self.t += self.cfg.rl_step_dt
         self.steps += 1
