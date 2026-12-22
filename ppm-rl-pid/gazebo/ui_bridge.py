@@ -106,6 +106,9 @@ class BridgeState:
     def _send_reset(self) -> None:
         """Ask gz_io to reset the Gazebo world (robot back to the origin, upright)."""
         print(f"[bridge] sending world reset (stream={self.gz_stream is not None})", flush=True)
+        # the world reset zeroes the real velocities - drop our stale estimate too
+        self.x = 0.0
+        self.xdot = 0.0
         if self.gz_stream is not None:
             try:
                 self.gz_stream.write(json.dumps({"reset": True}).encode() + b"\n")

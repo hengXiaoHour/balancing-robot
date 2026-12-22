@@ -66,20 +66,26 @@ class GzIo:
 
     # ------------------------------------------------------------- tcp io
     def _reset_world(self) -> None:
-        """Reset the Gazebo world: robot back to the origin, upright, at rest."""
+        """Put the robot back at the origin, upright, and brake the wheels.
+
+        reset {all: true} leaves DiffDrive undrivable afterwards and
+        reset {model_only: true} does not restore the pose, so we set the
+        model pose directly instead.
+        """
         try:
             res = subprocess.run(
-                ["gz", "service", "-s", "/world/balance/control",
-                 "--reqtype", "gz.msgs.WorldControl",
+                ["gz", "service", "-s", "/world/balance/set_pose",
+                 "--reqtype", "gz.msgs.Pose",
                  "--reptype", "gz.msgs.Boolean",
                  "--timeout", "500",
-                 "--req", "reset { model_only: true }"],
+                 "--req", 'name: "teeterbot", position: {z: 0.01}, orientation: {w: 1.0}'],
                 capture_output=True, timeout=5,
             )
-            print(f"[gz_io] world reset rc={res.returncode} out={res.stdout.strip()!r} "
+            self.pub.publish(Twist())  # brake the wheels right after the teleport
+            print(f"[gz_io] robot reset rc={res.returncode} out={res.stdout.strip()!r} "
                   f"err={res.stderr.strip()!r}", flush=True)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            print(f"[gz_io] world reset failed: {exc}", flush=True)
+            print(f"[gz_io] robot reset failed: {exc}", flush=True)
 
     def _publish_command(self, line: bytes) -> None:
         line = line.strip()
