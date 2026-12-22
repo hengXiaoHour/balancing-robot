@@ -107,7 +107,7 @@ class GainPolicy:
         state, so no sim->bridge unit calibration is needed.
         """
         gains = self.gains(pitch_deg, rate_dps)
-        return tuple(g / mu if mu else 1.0 for g, mu in zip(gains, self.y_mu))
+        return tuple(float(g / mu) if mu else 1.0 for g, mu in zip(gains, self.y_mu))
 
 
 class BridgeState:
