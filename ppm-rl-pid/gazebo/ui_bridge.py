@@ -51,6 +51,14 @@ PID_INTERVAL_MS = 20     # 50 Hz
 TELEMETRY_INTERVAL_MS = 100  # 10 Hz, same as the firmware's TELEMETRY_INTERVAL
 DEFAULT_ESP_IP = "192.168.100.27"  # hardcoded in UI/index.html and UI/js/state.js
 
+# Neural gain policy (the distilled PPO student exported from ppm-rl-pid).
+NN_MODEL_PATH = os.environ.get(
+    "BAL_NN_MODEL",
+    os.path.normpath(os.path.join(HERE, "..", "models", "distill_gainnet_2in.pt")))
+# Sim gain units -> this bridge's PID units (calibrated so the net's mean
+# kp ~24.5 maps to the hand-tuned bridge kp ~0.2).
+NN_SCALE = float(os.environ.get("BAL_NN_SCALE", "0.0082"))
+
 
 def clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
@@ -58,6 +66,39 @@ def clamp(value: float, lo: float, hi: float) -> float:
 
 def wrap_deg(angle: float) -> float:
     return (angle + 180.0) % 360.0 - 180.0
+
+
+class GainPolicy:
+    """The distilled 2-16-16-3 policy (torch) mapping pitch/rate to PID gains."""
+
+    def __init__(self, path: str, scale: float):
+        import torch
+
+        self.torch = torch
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        hidden = int(ckpt["hidden"])
+        in_dim = int(ckpt.get("in_dim", 2))
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(in_dim, hidden), torch.nn.ReLU(),
+            torch.nn.Linear(hidden, hidden), torch.nn.ReLU(),
+            torch.nn.Linear(hidden, 3),
+        )
+        self.net.load_state_dict(
+            {k.removeprefix("net."): v for k, v in ckpt["state_dict"].items()})
+        self.net.eval()
+        self.x_mu, self.x_sd = ckpt["x_mu"], ckpt["x_sd"]
+        self.y_mu, self.y_sd = ckpt["y_mu"], ckpt["y_sd"]
+        self.scale = scale
+
+    def gains(self, pitch_deg: float, rate_dps: float) -> tuple[float, float, float]:
+        """(kp, ki, kd) in this bridge's PID units."""
+        x = (pitch_deg * math.pi / 180.0, rate_dps * math.pi / 180.0)
+        xn = [(v - mu) / sd for v, mu, sd in zip(x, self.x_mu, self.x_sd)]
+        with self.torch.no_grad():
+            y = self.net(self.torch.tensor([xn], dtype=self.torch.float32)).numpy()[0]
+        gains = y * self.y_sd + self.y_mu
+        return (float(gains[0]) * self.scale, float(gains[1]) * self.scale,
+                float(gains[2]) * self.scale)
 
 
 class BridgeState:
@@ -71,6 +112,8 @@ class BridgeState:
         self.rate = 0.0       # deg/s
         self.x = 0.0          # m
         self.xdot = 0.0       # m/s
+        self.policy = None   # GainPolicy when the NN controller is enabled
+        self.integral = 0.0  # deg*s, PID integral
         self.setpoint = 0.0   # deg, stick pitch
         self.yaw_cmd = 0.0    # deg/s, stick yaw
         self.roll_cmd = 0.0
@@ -191,7 +234,12 @@ class BridgeState:
         lean_sp = clamp(LEAN_KV * (v_des - self.xdot), -MAX_LEAN, MAX_LEAN)
         # Same effective sign as the firmware: pidOutput = -(setpoint - pitch)
         error = self.pitch - lean_sp
-        linear = KP * error + KD * self.rate
+        if self.policy is not None:
+            kp, ki, kd = self.policy.gains(self.pitch, self.rate)
+        else:
+            kp, ki, kd = KP, 0.0, KD
+        self.integral = clamp(self.integral + error * dt, -50.0, 50.0)
+        linear = kp * error + ki * self.integral + kd * self.rate
         angular = math.radians(self.yaw_cmd)
         if not self.armed:
             linear = 0.0
@@ -364,7 +412,21 @@ def main() -> None:
     parser.add_argument("--ws-port", type=int, default=81)
     parser.add_argument("--gz-port", type=int, default=5555)
     parser.add_argument("--ui-dir", default=DEFAULT_UI_DIR)
+    parser.add_argument("--controller", choices=["pid", "nn"],
+                        default=os.environ.get("BAL_CONTROLLER", "pid"),
+                        help="pid = hand-set gains, nn = distilled RL policy")
+    parser.add_argument("--nn-model", default=NN_MODEL_PATH)
+    parser.add_argument("--nn-scale", type=float, default=NN_SCALE)
     args = parser.parse_args()
+
+    if args.controller == "nn":
+        try:
+            STATE.policy = GainPolicy(args.nn_model, args.nn_scale)
+            print(f"[bridge] controller: NN ({args.nn_model}, scale {args.nn_scale})", flush=True)
+        except Exception as exc:  # torch/model missing -> keep PID
+            print(f"[bridge] NN load failed ({exc}) - falling back to PID", flush=True)
+    else:
+        print("[bridge] controller: PID", flush=True)
 
     io_loop = tornado.ioloop.IOLoop.current()
     http_app = tornado.web.Application(
