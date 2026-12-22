@@ -43,6 +43,9 @@ V_LIMIT = float(os.environ.get("BAL_VLIM", "1.0"))  # m/s
 YAW_LIMIT = 2.0                                     # rad/s
 
 MAX_STICK_PITCH = 15.0   # deg - matches the UI's maxAngle cap
+MAX_SPEED = float(os.environ.get("BAL_VMAX", "1.5"))     # m/s at full stick
+LEAN_KV = float(os.environ.get("BAL_LEANKV", "4.0"))     # deg of lean per m/s of speed error
+MAX_LEAN = float(os.environ.get("BAL_MAXLEAN", "8.0"))   # deg - lean setpoint clamp
 MAX_STICK_YAW = 200.0    # deg/s - matches the UI's yawRate cap
 PID_INTERVAL_MS = 20     # 50 Hz
 TELEMETRY_INTERVAL_MS = 100  # 10 Hz, same as the firmware's TELEMETRY_INTERVAL
@@ -166,8 +169,13 @@ class BridgeState:
         self._last_tick = now
         tic = time.perf_counter()
 
+        # Outer velocity loop (Segway-style): the stick is a SPEED target; the
+        # balance loop only sees a small lean setpoint. Without this the robot
+        # keeps accelerating to hold a lean and eventually falls over.
+        v_des = (self.setpoint / MAX_STICK_PITCH) * MAX_SPEED
+        lean_sp = clamp(LEAN_KV * (v_des - self.xdot), -MAX_LEAN, MAX_LEAN)
         # Same effective sign as the firmware: pidOutput = -(setpoint - pitch)
-        error = self.pitch - self.setpoint
+        error = self.pitch - lean_sp
         linear = KP * error + KD * self.rate
         angular = math.radians(self.yaw_cmd)
         if not self.armed:
