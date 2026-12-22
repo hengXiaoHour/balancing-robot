@@ -37,9 +37,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_UI_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "UI"))
 
 # Balance PID defaults (override with BAL_KP / BAL_KD / BAL_VLIM).
-KP = float(os.environ.get("BAL_KP", "0.08"))        # m/s per deg of error
-KD = float(os.environ.get("BAL_KD", "0.008"))       # m/s per deg/s of rate
-V_LIMIT = float(os.environ.get("BAL_VLIM", "1.0"))  # m/s
+# 0.4 / 0.06 / 1.5 with BAL_KV=0.3 is the best-tested combo: stays upright
+# while driving (pitch < 1 deg) and coasts the least after stick release.
+KP = float(os.environ.get("BAL_KP", "0.4"))         # m/s per deg of error
+KD = float(os.environ.get("BAL_KD", "0.06"))        # m/s per deg/s of rate
+V_LIMIT = float(os.environ.get("BAL_VLIM", "1.5"))  # m/s
+BAL_DEBUG = os.environ.get("BAL_DEBUG", "") == "1"  # log the loop internals
 YAW_LIMIT = 2.0                                     # rad/s
 
 MAX_STICK_PITCH = 15.0   # deg - matches the UI's maxAngle cap
@@ -47,6 +50,10 @@ MAX_SPEED = float(os.environ.get("BAL_VMAX", "1.5"))     # m/s at full stick
 LEAN_KV = float(os.environ.get("BAL_LEANKV", "4.0"))     # deg of lean per m/s of speed error
 MAX_LEAN = float(os.environ.get("BAL_MAXLEAN", "8.0"))   # deg - lean setpoint clamp
 KI_BASE = float(os.environ.get("BAL_KI", "0.03"))        # m/s per deg*s, NN integral baseline
+# Direct speed term on the wheel command: linear += KV*(v_des - xdot).
+# The lean-setpoint loop cannot brake this plant - the balance loop keeps the
+# wheels ahead of the body, so the speed error never turns into deceleration.
+KV_SPEED = float(os.environ.get("BAL_KV", "0.3"))        # m/s per m/s of speed error
 MAX_STICK_YAW = 200.0    # deg/s - matches the UI's yawRate cap
 PID_INTERVAL_MS = 20     # 50 Hz
 TELEMETRY_INTERVAL_MS = 100  # 10 Hz, same as the firmware's TELEMETRY_INTERVAL
@@ -207,7 +214,8 @@ class BridgeState:
                 return [{"console": "gz-bridge CLI: help status arm disarm zero pitch <deg> yaw <deg/s>"}]
             if cmd == "status":
                 return [{"console": f"pitch={self.pitch:+.1f}deg sp={self.setpoint:+.1f}deg "
-                                    f"armed={self.armed} cmd={self.cmd_linear:+.2f}m/s "
+                                    f"speed={self.xdot:+.2f}m/s armed={self.armed} "
+                                    f"cmd={self.cmd_linear:+.2f}m/s "
                                     f"yaw={math.degrees(self.cmd_angular):+.0f}deg/s"}]
             if cmd == "arm":
                 self.set_armed(True)
@@ -250,7 +258,12 @@ class BridgeState:
             kp, ki, kd = KP, 0.0, KD
         self.integral = clamp(self.integral + error * dt, -50.0, 50.0)
         linear = kp * error + ki * self.integral + kd * self.rate
+        linear += KV_SPEED * (v_des - self.xdot)  # direct speed control (brakes)
         angular = math.radians(self.yaw_cmd)
+        if BAL_DEBUG:
+            print(f"[pid] t={now % 1000:7.3f} pitch={self.pitch:+6.2f} xdot={self.xdot:+6.3f} "
+                  f"lean={lean_sp:+5.2f} err={error:+6.2f} kp={kp:5.3f} kd={kd:5.3f} "
+                  f"v={linear:+6.3f}", flush=True)
         if not self.armed:
             linear = 0.0
             angular = 0.0

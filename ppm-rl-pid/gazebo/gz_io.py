@@ -2,9 +2,10 @@
 """Gazebo transport <-> TCP JSON bridge for the balancing robot.
 
 Runs INSIDE the Gazebo container (python3.10 with the gz python bindings).
-It subscribes to the robot's "imu" and "odom" topics, streams compact JSON
-lines over TCP to 127.0.0.1:5555 (the host-side ui_bridge.py), and publishes
-Twist commands on "cmd_vel" for every command line it receives back.
+It subscribes to the robot's "imu" topic and the world pose info, streams
+compact JSON lines over TCP to 127.0.0.1:5555 (the host-side ui_bridge.py),
+and publishes Twist commands on "cmd_vel" for every command line it
+receives back.
 
 Wire protocol - one JSON object per line:
   out: {"pitch": deg, "rate": deg/s, "x": m, "xdot": m/s}
@@ -25,13 +26,19 @@ import threading
 import time
 
 from gz.msgs10.imu_pb2 import IMU
-from gz.msgs10.odometry_pb2 import Odometry
+from gz.msgs10.pose_v_pb2 import Pose_V
 from gz.msgs10.twist_pb2 import Twist
 from gz.transport13 import Node
 
 HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 5555
 SEND_HZ = 50.0
+MODEL_NAME = "teeterbot"
+# /odom publishes an empty twist and a wheel-integrated pose (it showed x=25 m
+# while the robot stood at the origin), so speed comes from differentiating
+# the TRUE model pose - without it the bridge's speed loop never brakes or
+# caps speed (xdot was always 0).
+XDOT_ALPHA = 0.3  # low-pass on the differentiated speed
 
 
 def pitch_from_quat(q) -> float:
@@ -51,6 +58,8 @@ class GzIo:
         self._rate = 0.0  # deg/s
         self._x = 0.0  # m
         self._xdot = 0.0  # m/s
+        self._prev_x = None
+        self._prev_t = None
         self.running = True
 
     # -------------------------------------------------------- gz callbacks
@@ -59,10 +68,21 @@ class GzIo:
             self._pitch = math.degrees(pitch_from_quat(msg.orientation))
             self._rate = math.degrees(msg.angular_velocity.y)
 
-    def on_odom(self, msg) -> None:
-        with self._lock:
-            self._x = msg.pose.position.x
-            self._xdot = msg.twist.linear.x
+    def on_pose(self, msg) -> None:
+        for pose in msg.pose:
+            if pose.name != MODEL_NAME:
+                continue
+            x = pose.position.x
+            if abs(x) > 50.0:  # a stale/parallel world stream interleaves on
+                continue      # this topic - the real robot stays near 0
+            now = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
+            with self._lock:
+                self._x = x
+                if self._prev_x is not None and now > self._prev_t:
+                    raw = (x - self._prev_x) / (now - self._prev_t)
+                    self._xdot += XDOT_ALPHA * (raw - self._xdot)
+                self._prev_x = x
+                self._prev_t = now
 
     # ------------------------------------------------------------- tcp io
     def _reset_world(self) -> None:
@@ -82,6 +102,10 @@ class GzIo:
                 capture_output=True, timeout=5,
             )
             self.pub.publish(Twist())  # brake the wheels right after the teleport
+            with self._lock:  # the teleport is not real motion - drop the speed estimate
+                self._prev_x = None
+                self._x = 0.0
+                self._xdot = 0.0
             print(f"[gz_io] robot reset rc={res.returncode} out={res.stdout.strip()!r} "
                   f"err={res.stderr.strip()!r}", flush=True)
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -180,8 +204,8 @@ class GzIo:
 
     def run(self) -> None:
         ok_imu = self.node.subscribe(IMU, "imu", self.on_imu)
-        ok_odom = self.node.subscribe(Odometry, "odom", self.on_odom)
-        print(f"[gz_io] subscribed imu={ok_imu} odom={ok_odom}", flush=True)
+        ok_pose = self.node.subscribe(Pose_V, "/world/balance/pose/info", self.on_pose)
+        print(f"[gz_io] subscribed imu={ok_imu} pose={ok_pose}", flush=True)
         threading.Thread(target=self._connect_loop, daemon=True).start()
         self._send_loop()
 
