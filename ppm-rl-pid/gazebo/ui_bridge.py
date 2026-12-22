@@ -37,11 +37,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_UI_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "UI"))
 
 # Balance PID defaults (override with BAL_KP / BAL_KD / BAL_VLIM).
-# 0.4 / 0.06 / 1.5 with BAL_KV=0.3 is the best-tested combo: stays upright
-# while driving (pitch < 1 deg) and coasts the least after stick release.
+# 0.4 / 0.05 / 0.6 with BAL_KV=0.3 is the best-tested combo on the TeeterBot:
+# survives joystick driving with the smallest wobble (max pitch ~6 deg) -
+# the old 0.08/0.008 defaults actually FALL under the same stick input.
 KP = float(os.environ.get("BAL_KP", "0.4"))         # m/s per deg of error
-KD = float(os.environ.get("BAL_KD", "0.06"))        # m/s per deg/s of rate
-V_LIMIT = float(os.environ.get("BAL_VLIM", "1.5"))  # m/s
+KD = float(os.environ.get("BAL_KD", "0.05"))        # m/s per deg/s of rate
+V_LIMIT = float(os.environ.get("BAL_VLIM", "0.6"))  # m/s
 BAL_DEBUG = os.environ.get("BAL_DEBUG", "") == "1"  # log the loop internals
 YAW_LIMIT = 2.0                                     # rad/s
 
