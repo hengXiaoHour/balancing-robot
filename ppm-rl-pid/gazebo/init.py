@@ -93,9 +93,10 @@ def start() -> None:
                     "/work/ppm-rl-pid/gazebo/gz_io.py"])
 
     env = dict(os.environ,
-               BAL_KP=os.environ.get("BAL_KP", "0.2"),
-               BAL_KD=os.environ.get("BAL_KD", "0.026"),
-               BAL_VLIM=os.environ.get("BAL_VLIM", "4"))
+               BAL_KP=os.environ.get("BAL_KP", "0.4"),
+               BAL_KD=os.environ.get("BAL_KD", "0.05"),
+               BAL_VLIM=os.environ.get("BAL_VLIM", "0.6"),
+               BAL_KV=os.environ.get("BAL_KV", "0.3"))
     BRIDGE_LOG.parent.mkdir(parents=True, exist_ok=True)
     log = open(BRIDGE_LOG, "a")
     bridge = subprocess.Popen(
