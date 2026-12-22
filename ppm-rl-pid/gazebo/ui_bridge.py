@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Host bridge: the REAL firmware Web UI <-> Gazebo (Route C).
+
+Serves the firmware UI unchanged from UI/ on HTTP :8080, speaks the
+firmware's WebSocket protocol on :81, accepts gz_io.py's TCP JSON stream on
+127.0.0.1:5555, and runs a 50 Hz PID that turns the UI stick into cmd_vel for
+the Gazebo robot:
+
+    cmd_vel = kp * (pitch_deg - stick_pitch_deg) + kd * pitch_rate_dps
+    yaw     = stick_yaw (deg/s) -> Twist.angular.z (wheel speed difference)
+
+cmd_vel is forced to 0 while disarmed. The UI's hardcoded ESP IP is rewritten
+at serve time to whatever host served the page, so the browser dials this
+bridge instead of the real robot.
+
+Run with: /home/chenla/.venvs/balancing-rl/bin/python ui_bridge.py
+Options:  --http-port 8080 --ws-port 81 --gz-port 5555 --ui-dir <path>
+Tuning:   BAL_KP (m/s per deg), BAL_KD (m/s per deg/s), BAL_VLIM (m/s).
+"""
+
+import argparse
+import json
+import math
+import mimetypes
+import os
+import signal
+import time
+
+import tornado.httpserver
+import tornado.ioloop
+import tornado.iostream
+import tornado.tcpserver
+import tornado.web
+import tornado.websocket
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_UI_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "UI"))
+
+# Balance PID defaults (override with BAL_KP / BAL_KD / BAL_VLIM).
+KP = float(os.environ.get("BAL_KP", "0.08"))        # m/s per deg of error
+KD = float(os.environ.get("BAL_KD", "0.008"))       # m/s per deg/s of rate
+V_LIMIT = float(os.environ.get("BAL_VLIM", "1.0"))  # m/s
+YAW_LIMIT = 2.0                                     # rad/s
+
+MAX_STICK_PITCH = 15.0   # deg - matches the UI's maxAngle cap
+MAX_STICK_YAW = 200.0    # deg/s - matches the UI's yawRate cap
+PID_INTERVAL_MS = 20     # 50 Hz
+TELEMETRY_INTERVAL_MS = 100  # 10 Hz, same as the firmware's TELEMETRY_INTERVAL
+DEFAULT_ESP_IP = "192.168.100.27"  # hardcoded in UI/index.html and UI/js/state.js
+
+
+def clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def wrap_deg(angle: float) -> float:
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+class BridgeState:
+    """Latest robot + stick state shared by the TCP, WS and PID loop.
+
+    Everything runs on the tornado IOLoop thread, so no locks are needed.
+    """
+
+    def __init__(self) -> None:
+        self.pitch = 0.0      # deg, from the Gazebo IMU
+        self.rate = 0.0       # deg/s
+        self.x = 0.0          # m
+        self.xdot = 0.0       # m/s
+        self.setpoint = 0.0   # deg, stick pitch
+        self.yaw_cmd = 0.0    # deg/s, stick yaw
+        self.roll_cmd = 0.0
+        self.throttle = 0.0
+        self.armed = False
+        self.yaw_angle = 0.0  # integrated from the commanded yaw rate (display)
+        self.cmd_linear = 0.0
+        self.cmd_angular = 0.0
+        self.pid_pitch = 0.0
+        self.pid_yaw = 0.0
+        self.motor_left = 0.0
+        self.motor_right = 0.0
+        self.loop_rate = 0.0
+        self.cpu_load = 0.0
+        self.gz_stream = None
+        self._tick_times = []
+        self._last_tick = None
+
+    # ------------------------------------------------------------ inputs
+    def feed_gz(self, msg: dict) -> None:
+        """One line from gz_io.py: {"pitch","rate","x","xdot"}."""
+        try:
+            self.pitch = float(msg.get("pitch", self.pitch))
+            self.rate = float(msg.get("rate", self.rate))
+            self.x = float(msg.get("x", self.x))
+            self.xdot = float(msg.get("xdot", self.xdot))
+        except (TypeError, ValueError):
+            pass
+
+    def set_armed(self, armed: bool) -> None:
+        self.armed = bool(armed)
+
+    def handle_ui(self, data: dict) -> list:
+        """Apply one UI frame; returns reply frames (console / state)."""
+        replies = []
+        try:
+            if "pitch" in data:
+                self.setpoint = clamp(float(data["pitch"]), -MAX_STICK_PITCH, MAX_STICK_PITCH)
+            if "roll" in data:
+                self.roll_cmd = clamp(float(data["roll"]), -MAX_STICK_PITCH, MAX_STICK_PITCH)
+            if "yaw" in data:
+                self.yaw_cmd = clamp(float(data["yaw"]), -MAX_STICK_YAW, MAX_STICK_YAW)
+            if "throttle" in data:
+                self.throttle = clamp(float(data["throttle"]), 0.0, 100.0)
+        except (TypeError, ValueError):
+            pass
+        if "arm" in data:
+            arm = data["arm"]
+            self.set_armed(arm is True or arm in (1, "true", "1"))
+        if "reboot" in data:
+            self.set_armed(False)
+            replies.append({"console": "[INFO] Gazebo bridge: reboot -> disarmed (no restart)"})
+        if "cli" in data:
+            replies.extend(self.run_cli(str(data["cli"])))
+        if "load" in data:
+            replies.append(self.state())
+        if "pid_tune" in data:
+            replies.append({"console": "[PID] Gazebo bridge gains are fixed (BAL_KP/BAL_KD) - not changed"})
+        return replies
+
+    def run_cli(self, line: str) -> list:
+        """Tiny console: a short frame per command, firmware-style."""
+        parts = line.strip().split()
+        cmd = parts[0].lower() if parts else ""
+        try:
+            if cmd in ("help", "?"):
+                return [{"console": "gz-bridge CLI: help status arm disarm zero pitch <deg> yaw <deg/s>"}]
+            if cmd == "status":
+                return [{"console": f"pitch={self.pitch:+.1f}deg sp={self.setpoint:+.1f}deg "
+                                    f"armed={self.armed} cmd={self.cmd_linear:+.2f}m/s "
+                                    f"yaw={math.degrees(self.cmd_angular):+.0f}deg/s"}]
+            if cmd == "arm":
+                self.set_armed(True)
+                return [{"console": "[INFO] ARMED via CLI"}]
+            if cmd == "disarm":
+                self.set_armed(False)
+                return [{"console": "[INFO] DISARMED via CLI"}]
+            if cmd == "zero":
+                self.setpoint = 0.0
+                self.yaw_cmd = 0.0
+                return [{"console": "[INFO] stick setpoints zeroed"}]
+            if cmd == "pitch" and len(parts) > 1:
+                self.setpoint = clamp(float(parts[1]), -MAX_STICK_PITCH, MAX_STICK_PITCH)
+                return [{"console": f"[INFO] pitch setpoint {self.setpoint:+.1f}deg"}]
+            if cmd == "yaw" and len(parts) > 1:
+                self.yaw_cmd = clamp(float(parts[1]), -MAX_STICK_YAW, MAX_STICK_YAW)
+                return [{"console": f"[INFO] yaw setpoint {self.yaw_cmd:+.0f}deg/s"}]
+        except ValueError:
+            return [{"console": f"gz-bridge: bad value in '{line.strip()}'"}]
+        return [{"console": f"gz-bridge: unknown command '{line.strip()}' (try help)"}]
+
+    # ----------------------------------------------------------- 50 Hz PID
+    def pid_step(self) -> None:
+        now = time.monotonic()
+        dt = (now - self._last_tick) if self._last_tick else PID_INTERVAL_MS / 1000.0
+        self._last_tick = now
+        tic = time.perf_counter()
+
+        # Same effective sign as the firmware: pidOutput = -(setpoint - pitch)
+        error = self.pitch - self.setpoint
+        linear = KP * error + KD * self.rate
+        angular = math.radians(self.yaw_cmd)
+        if not self.armed:
+            linear = 0.0
+            angular = 0.0
+        linear = clamp(linear, -V_LIMIT, V_LIMIT)
+        angular = clamp(angular, -YAW_LIMIT, YAW_LIMIT)
+        self.cmd_linear = linear
+        self.cmd_angular = angular
+        self.pid_pitch = linear
+        self.pid_yaw = math.degrees(angular)
+        # Differential wheel speeds -> the UI's [L,R] motor telemetry.
+        self.motor_left = clamp(255.0 * (linear / V_LIMIT - angular / YAW_LIMIT), -255.0, 255.0)
+        self.motor_right = clamp(255.0 * (linear / V_LIMIT + angular / YAW_LIMIT), -255.0, 255.0)
+        self.yaw_angle = wrap_deg(self.yaw_angle + math.degrees(angular) * dt)
+
+        # Loop-rate and CPU-load KPIs from the real tick timing.
+        self._tick_times.append(now)
+        while self._tick_times and now - self._tick_times[0] > 1.0:
+            self._tick_times.pop(0)
+        self.loop_rate = float(len(self._tick_times))
+        spent = (time.perf_counter() - tic) / (PID_INTERVAL_MS / 1000.0) * 100.0
+        self.cpu_load = 0.9 * self.cpu_load + 0.1 * spent
+
+        if self.gz_stream is not None:
+            line = json.dumps({"cmd_vel": round(linear, 3),
+                               "yaw_rate": round(angular, 3)}) + "\n"
+            try:
+                self.gz_stream.write(line.encode())
+            except tornado.iostream.StreamClosedError:
+                self.gz_stream = None  # gz_io went away; handler already cleaned up
+
+    # ------------------------------------------------------------ outputs
+    def telemetry(self) -> dict:
+        """The frame the UI renders - same keys as the firmware's broadcast."""
+        return {
+            "pitch": round(self.pitch, 2),
+            "roll": 0.0,
+            "yaw": round(self.yaw_angle, 1),
+            "motor_left": round(self.motor_left, 1),
+            "motor_right": round(self.motor_right, 1),
+            "pid_pitch": round(self.pid_pitch, 3),
+            "pid_yaw": round(self.pid_yaw, 1),
+            "armed": self.armed,
+            "throttle": round(self.throttle, 1),
+            "battery": 12.0,          # no pack in Gazebo - a healthy level
+            "loop_rate": round(self.loop_rate, 1),
+            "filter_time": 120,      # no MCU filter/heap here: plausible
+            "avg_filter_time": 110,  # stand-ins keep the UI fields populated
+            "heap_free": 200000,
+            "heap_min": 180000,
+            "cpu_load": round(self.cpu_load, 1),
+            "filter": "Complementary",
+        }
+
+    def state(self) -> dict:
+        """The firmware's buildStateJson() shape (autofills the UI inputs)."""
+        return {
+            "pitch_p": KP, "pitch_i": 0.0, "pitch_d": KD,
+            "roll_p": 0.0, "roll_i": 0.0, "roll_d": 0.0,
+            "yaw_p": 1.0, "yaw_i": 0.0, "yaw_d": 0.0,
+            "trim_pitch": 0.0, "trim_roll": 0.0,
+        }
+
+
+STATE = BridgeState()
+WS_CLIENTS = set()
+
+
+def broadcast_telemetry() -> None:
+    if not WS_CLIENTS:
+        return
+    frame = json.dumps(STATE.telemetry())
+    for client in list(WS_CLIENTS):
+        try:
+            client.write_message(frame)
+        except tornado.websocket.WebSocketClosedError:
+            WS_CLIENTS.discard(client)
+
+
+class FirmwareWsHandler(tornado.websocket.WebSocketHandler):
+    """The firmware's WebSocket protocol (:81) - same frames the UI already speaks."""
+
+    def check_origin(self, origin):
+        return True  # UI is served from :8080, the firmware never checked origins
+
+    def open(self):
+        WS_CLIENTS.add(self)
+        self.write_message(json.dumps(STATE.state()))  # like broadcastState()
+
+    def on_close(self):
+        WS_CLIENTS.discard(self)
+
+    def on_message(self, message):
+        try:
+            data = json.loads(message)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        was_armed = STATE.armed
+        replies = STATE.handle_ui(data)
+        if STATE.armed != was_armed:
+            replies.append({"console": "[INFO] ARMED via WebSocket" if STATE.armed
+                            else "[INFO] DISARMED via WebSocket"})
+        for reply in replies:
+            self.write_message(json.dumps(reply))
+
+
+class GzIoServer(tornado.tcpserver.TCPServer):
+    """Accepts gz_io.py's TCP JSON stream on 127.0.0.1:5555."""
+
+    async def handle_stream(self, stream, address):
+        print(f"[gz] gz_io connected from {address}", flush=True)
+        STATE.gz_stream = stream
+        try:
+            while True:
+                line = await stream.read_until(b"\n")
+                try:
+                    msg = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if isinstance(msg, dict):
+                    STATE.feed_gz(msg)
+        except tornado.iostream.StreamClosedError:
+            pass
+        finally:
+            if STATE.gz_stream is stream:
+                STATE.gz_stream = None
+            print("[gz] gz_io disconnected", flush=True)
+
+
+class UiFileHandler(tornado.web.RequestHandler):
+    """Serves UI/ as-is, except the hardcoded ESP IP (and WS port) are rewritten."""
+
+    def initialize(self, ui_dir, ws_port):
+        self.ui_dir = os.path.realpath(ui_dir)
+        self.ws_port = ws_port
+
+    def get(self, path):
+        rel = path or "index.html"
+        full = os.path.realpath(os.path.join(self.ui_dir, rel))
+        if full != self.ui_dir and not full.startswith(self.ui_dir + os.sep):
+            raise tornado.web.HTTPError(404)  # path traversal
+        if os.path.isdir(full):
+            full = os.path.join(full, "index.html")
+        if not os.path.isfile(full):
+            raise tornado.web.HTTPError(404)
+        mime = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        with open(full, "rb") as f:
+            body = f.read()
+        if mime.startswith("text/") or mime in ("application/javascript",
+                                               "application/json", "image/svg+xml"):
+            text = body.decode("utf-8", "replace")
+            # The UI dials the IP it was built with; point it at the host that
+            # served this page so the browser connects to THIS bridge.
+            host = self.request.host_name or "127.0.0.1"
+            body = text.replace(DEFAULT_ESP_IP, host)
+            # binding :81 needs root - follow the actual --ws-port
+            if self.ws_port != 81:
+                body = body.replace(":81", f":{self.ws_port}")
+            body = body.encode("utf-8")
+        self.set_header("Content-Type", mime)
+        self.set_header("Cache-Control", "no-cache")  # mirrors the firmware
+        self.write(body)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Firmware Web UI <-> Gazebo bridge")
+    parser.add_argument("--http-port", type=int, default=8080)
+    parser.add_argument("--ws-port", type=int, default=81)
+    parser.add_argument("--gz-port", type=int, default=5555)
+    parser.add_argument("--ui-dir", default=DEFAULT_UI_DIR)
+    args = parser.parse_args()
+
+    io_loop = tornado.ioloop.IOLoop.current()
+    http_app = tornado.web.Application(
+        [(r"/(.*)", UiFileHandler, {"ui_dir": args.ui_dir, "ws_port": args.ws_port})])
+    ws_app = tornado.web.Application([(r"/", FirmwareWsHandler)])
+    http_app.listen(args.http_port)
+    ws_app.listen(args.ws_port)
+    GzIoServer().listen(args.gz_port, address="127.0.0.1")
+
+    tornado.ioloop.PeriodicCallback(STATE.pid_step, PID_INTERVAL_MS).start()
+    tornado.ioloop.PeriodicCallback(broadcast_telemetry, TELEMETRY_INTERVAL_MS).start()
+
+    def stop(*_):
+        io_loop.add_callback(io_loop.stop)
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    print(f"[bridge] UI http://0.0.0.0:{args.http_port}/  ws://0.0.0.0:{args.ws_port}  "
+          f"gz_io tcp 127.0.0.1:{args.gz_port}  kp={KP} kd={KD} vlim={V_LIMIT}", flush=True)
+    io_loop.start()
+
+
+if __name__ == "__main__":
+    main()

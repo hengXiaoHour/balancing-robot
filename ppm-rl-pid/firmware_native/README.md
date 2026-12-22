@@ -1,0 +1,43 @@
+# firmware_native - native host build of the real firmware control core
+
+Compiles the **unmodified** firmware source
+`../../firmware/balancing_robot/src/control/pid_controller.cpp` with `g++` on
+Linux, against minimal Arduino shims. Nothing under `firmware/` is ever
+modified.
+
+```sh
+make test     # build + run test_core
+make clean
+```
+
+## Layout
+
+- `shims/` - header-only Arduino stand-ins (each symbol `inline`):
+  - `Arduino.h` - `millis()`, `micros()` (deterministic virtual clock, only
+    advanced by `delay()`/`delayMicroseconds()`), `delay()`, `constrain()`,
+    `abs()` (float/double overloads), `PI`/`HALF_PI`/`TWO_PI`/`DEG_TO_RAD`/
+    `RAD_TO_DEG`, `sq()`, `radians()`, `degrees()`, `HIGH`/`LOW`/`INPUT`/
+    `OUTPUT`/`INPUT_PULLUP`, `byte`/`boolean` typedefs, GPIO/ADC no-op stubs,
+    `Serial` stub (`HardwareSerial`, output to stdout, no input).
+  - `SPI.h` - `SPISettings`, `SPIClass` + `SPI` object, `MSBFIRST`/`LSBFIRST`,
+    `SPI_MODE0..3` (needed by the firmware sensor driver headers that
+    `settings.h` pulls in via `imu_select.h`).
+  - `Preferences.h` - in-memory ESP32 NVS `Preferences` stub (`begin`, `end`,
+    `get/put` for Float/Int/UInt/Bool/String/Bytes, `isKey`, `remove`,
+    `clear`). `getString` returns `std::string` (no Arduino `String` shim).
+- `test_core.cpp` - includes the real `pid_controller.h`, supplies the shared
+  globals the firmware defines elsewhere (`state.cpp`, `calibration.cpp`,
+  `motor_control.cpp`), then checks:
+  1. zero pitch error -> exactly zero output,
+  2. a +5 deg pitch tilt for 1000 steps at `dt = 1 ms` -> output finite every
+     step, positive sign, magnitude non-decreasing, integral grows it beyond
+     the P term (printed every 100 steps),
+  3. 10 deg tilt gives a larger output than 5 deg,
+  4. -5 deg tilt gives a negative output.
+
+## Include path
+
+`-Ishims -I<firmware>/src/control -I<firmware>/src/config -I<firmware>/src/sensors`
+so the real headers (`pid_controller.h`, `settings.h`, `axis_map.h`,
+`board_pins.h`, `imu_select.h`, sensor driver headers) resolve exactly as in
+the firmware tree.
