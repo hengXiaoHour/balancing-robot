@@ -1,6 +1,7 @@
 #include "../config/settings.h"  // FIRST: macros used by serial_commands.h (#if guards)
 #include "serial_commands.h"
 #include "../system/csv_log.h"
+#include "../control/nn_gain.h"
 #include "../control/motor_control.h"  // stopMotors()
 #include "../control/pid_controller.h"  // speed setpoints
 #include "../control/cascade_pid_controller.h"  // cascade externs (when enabled)
@@ -126,6 +127,11 @@ void printWelcomeBanner() {
   Serial.println("  log save       - Persist the buffer to NVS");
   Serial.println("  log load       - Restore the buffer saved in NVS");
   Serial.println("  log clear      - Empty the buffer");
+  Serial.println("\nNeural Gain Scheduling (distilled RL policy):");
+  Serial.println("  nn on yes      - Enable NN gain scheduling (overrides pp/pi/pd)");
+  Serial.println("  nn off         - Disable (gains stay at the last NN values)");
+  Serial.println("  nn status      - State, scale and current gains");
+  Serial.println("  nn scale <val> - Sim->firmware gain scale (default 71.5)");
   Serial.println("\nWiFi & OTA Commands:");
   Serial.println("  wifi/wifi_status - Show WiFi status (passwords masked)");
   Serial.println("  wifi show      - Show WiFi config + NVS/defaults source");
@@ -1010,6 +1016,31 @@ static void dispatchSerialLine(String raw) {
     else if (command == "log clear") {
       csvLogClear();
       Serial.println("[LOG] cleared");
+    }
+    else if (command == "nn on") {
+      Serial.println("[NN] WARNING: the network overwrites KP/KI/KD continuously.");
+      Serial.println("[NN] Type 'nn on yes' to confirm (wheels up first!).");
+    }
+    else if (command == "nn on yes") {
+      nnGainSetEnabled(true);
+      Serial.printf("[NN] enabled | scale %.2f\n", nnGainScale());
+    }
+    else if (command == "nn off") {
+      nnGainSetEnabled(false);
+      Serial.println("[NN] disabled - gains stay at the last NN values (use 'load' or pp/pi/pd)");
+    }
+    else if (command == "nn status") {
+      float nkp, nki, nkd;
+      nnGainGet(&nkp, &nki, &nkd);
+      Serial.printf("[NN] %s | scale %.2f | kp=%.1f ki=%.2f kd=%.2f\n",
+                    nnGainEnabled() ? "ACTIVE" : "off", nnGainScale(), nkp, nki, nkd);
+    }
+    else if (command.startsWith("nn scale ")) {
+      if (nnGainSetScale(command.substring(9).toFloat())) {
+        Serial.printf("[NN] scale %.2f\n", nnGainScale());
+      } else {
+        Serial.println("[NN] rejected: scale must be >0 and <=10000");
+      }
     }
     else if (handlePIDCommand(command)) {
       // PID-tuning sub-commands (see serial_pid_commands.cpp)

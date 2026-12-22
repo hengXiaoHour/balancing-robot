@@ -33,10 +33,10 @@ from balance_env import BalanceEnv  # noqa: E402
 
 
 class GainNet(nn.Module):
-    def __init__(self, hidden: int = 16):
+    def __init__(self, in_dim: int = 4, hidden: int = 16):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(4, hidden), nn.ReLU(),
+            nn.Linear(in_dim, hidden), nn.ReLU(),
             nn.Linear(hidden, hidden), nn.ReLU(),
             nn.Linear(hidden, 3),
         )
@@ -80,6 +80,9 @@ def main() -> None:
     parser.add_argument("--val-episodes", type=int, default=15)
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--hidden", type=int, default=16)
+    parser.add_argument("--inputs", type=int, default=4, choices=[2, 4],
+                        help="2 = pitch + pitch rate only (matches the real robot, "
+                             "which has no wheel encoders)")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default="results/distill_history.csv")
@@ -101,6 +104,11 @@ def main() -> None:
     x_va = np.concatenate([e[0] for e in val_eps])
     y_va = np.concatenate([e[1] for e in val_eps])
 
+    if args.inputs == 2:
+        # The real robot has no wheel encoders: only pitch + pitch rate are
+        # observable, so drop x and x_dot from the student's inputs.
+        x_tr, x_va = x_tr[:, :2], x_va[:, :2]
+
     # normalization computed on the TRAIN split only (honest)
     x_mu, x_sd = x_tr.mean(0), x_tr.std(0) + 1e-8
     y_mu, y_sd = y_tr.mean(0), y_tr.std(0) + 1e-8
@@ -111,7 +119,7 @@ def main() -> None:
     tx, ty = to_t(x_tr, x_mu, x_sd), to_t(y_tr, y_mu, y_sd)
     vx, vy = to_t(x_va, x_mu, x_sd), to_t(y_va, y_mu, y_sd)
 
-    model = GainNet(args.hidden).to(device)
+    model = GainNet(args.inputs, args.hidden).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     loss_fn = nn.MSELoss()
 
@@ -149,6 +157,7 @@ def main() -> None:
     Path(args.save).parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "state_dict": model.state_dict(),
+        "in_dim": args.inputs,
         "x_mu": x_mu, "x_sd": x_sd, "y_mu": y_mu, "y_sd": y_sd,
         "hidden": args.hidden,
     }, args.save)

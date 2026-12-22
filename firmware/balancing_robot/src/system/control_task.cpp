@@ -1,5 +1,6 @@
 #include "control_task.h"
 #include "csv_log.h"
+#include "../control/nn_gain.h"
 
 // Definitions live here (were in balancing_robot.ino); externs in control_task.h
 // (controlLoopRunning was dead — declared, never read — deleted)
@@ -142,6 +143,20 @@ void controlLoopTask(void *pvParameters) {
 
       if (!motorsArmed) {
         motorsActive = false;
+      }
+
+      // ===== NEURAL GAIN SCHEDULING (50 Hz) =====
+      // Distilled RL policy sets KP/KI/KD from pitch + pitch rate.
+      if (nnGainEnabled()) {
+        static unsigned long lastNnMs = 0;
+        static float lastNnPitch = 0.0f;
+        unsigned long now = millis();
+        if (now - lastNnMs >= 20) {
+          float rateDps = (filtered_pitch - lastNnPitch) * 1000.0f / (now - lastNnMs);
+          lastNnPitch = filtered_pitch;
+          lastNnMs = now;
+          nnGainUpdate(filtered_pitch, rateDps);
+        }
       }
 
       if (testMotorActive) {

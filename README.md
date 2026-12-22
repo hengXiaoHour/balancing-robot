@@ -56,6 +56,12 @@ pwm_left,pwm_right,kp,ki,kd`, 100 lines by default, `log rate <ms>` changes
 the period), `log save` persists it to NVS, and `log load` + `log dump`
 print it back after a reboot - copy the dump into a CSV to analyze the run.
 
+Neural gain scheduling: `nn on yes` lets the distilled RL policy set the
+pitch PID gains every 20 ms (2-16-16-3 MLP exported to `nn_gain_weights.h`
+by `ppm-rl-pid/export_nn.py`); `nn off` stops it, `nn status` shows the
+current gains, and `nn scale <f>` converts sim units to firmware units
+(default 71.5 = 4095 x pi/180, refine it by system identification).
+
 ## Web UI
 
 Dark HUD theme, four tabs. Served by the robot itself on port 80 —

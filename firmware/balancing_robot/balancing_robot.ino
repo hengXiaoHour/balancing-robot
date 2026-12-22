@@ -45,6 +45,7 @@
 // System
 #include "src/system/prefs.h"
 #include "src/system/csv_log.h"
+#include "src/control/nn_gain.h"
 #include "src/config/pins_live.h"
 #include "src/comms/wifi_creds.h"
 #include "src/system/battery.h"
@@ -96,6 +97,7 @@ void setup() {
   loadCalibrationBias();
   loadPIDFromPreferences();
   csvLogInit();
+  nnGainInit();
 
   if (!commsUseEspNow()) {
     initWiFi();
