@@ -73,7 +73,7 @@ class GzIo:
                  "--reqtype", "gz.msgs.WorldControl",
                  "--reptype", "gz.msgs.Boolean",
                  "--timeout", "500",
-                 "--req", "reset { all: true }"],
+                 "--req", "reset { model_only: true }"],
                 capture_output=True, timeout=5,
             )
             print(f"[gz_io] world reset rc={res.returncode} out={res.stdout.strip()!r} "
