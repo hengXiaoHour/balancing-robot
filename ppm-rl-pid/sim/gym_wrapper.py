@@ -19,8 +19,10 @@ from gymnasium import spaces
 
 try:  # normal use: imported as sim.gym_wrapper from the repo root
     from sim.balance_env import BalanceEnv, RobotParams, SimConfig
+    from sim.bridge_env import BridgeEnv
 except ImportError:  # running inside sim/ (python gym_wrapper.py)
     from balance_env import BalanceEnv, RobotParams, SimConfig
+    from bridge_env import BridgeEnv
 
 
 class BalanceGymEnv(gym.Env):
@@ -92,6 +94,32 @@ class BalanceGymEnv(gym.Env):
 
     def close(self):
         super().close()
+
+
+class BridgeGymEnv(BalanceGymEnv):
+    """BridgeEnv (the Gazebo bridge's control law) with the Gymnasium API.
+
+    Same observation/action interface as BalanceGymEnv - action: Box(-1, 1, (3,))
+    mapped to the bridge PID gains (kp, ki, kd).
+    """
+
+    def __init__(self, cfg: SimConfig | None = None, seed: int | None = None,
+                 render_mode: str | None = None):
+        gym.Env.__init__(self)
+        if render_mode not in (None, "human"):
+            raise ValueError(f"unsupported render_mode: {render_mode!r}")
+        self.render_mode = render_mode
+        self.env = BridgeEnv(cfg=cfg, seed=seed)
+        self.observation_space = spaces.Box(
+            low=np.array([-np.pi, -50.0, -30.0, -50.0], dtype=np.float32),
+            high=np.array([np.pi, 50.0, 30.0, 50.0], dtype=np.float32),
+            dtype=np.float32,
+        )
+        self.action_space = spaces.Box(
+            low=-np.ones(3, dtype=np.float32),
+            high=np.ones(3, dtype=np.float32),
+            dtype=np.float32,
+        )
 
 
 if __name__ == "__main__":

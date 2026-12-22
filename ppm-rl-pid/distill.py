@@ -50,14 +50,16 @@ def gains_from_action(action: np.ndarray, ranges) -> np.ndarray:
                      for a, (lo, hi) in zip(action, ranges)], dtype=np.float32)
 
 
-def collect(model, episodes: int, seed0: int = 100, env_kwargs: dict | None = None):
+def collect(model, episodes: int, seed0: int = 100, env_kwargs: dict | None = None,
+            env_cls=None):
     """Run the PPO teacher; return per-episode lists of (obs, gains)."""
     env_kwargs = env_kwargs or {}
+    env_cls = env_cls or BalanceEnv
     rng = np.random.default_rng(seed0)
-    ranges = BalanceEnv(seed=0, **env_kwargs).cfg.gain_ranges
+    ranges = env_cls(seed=0, **env_kwargs).cfg.gain_ranges
     per_episode = []
     for ep in range(episodes):
-        env = BalanceEnv(seed=seed0 + ep, **env_kwargs)
+        env = env_cls(seed=seed0 + ep, **env_kwargs)
         env.cfg.init_tilt_rad = float(np.radians(rng.uniform(0.5, 5.0)))
         obs = env.reset()
         xs, ys, done = [], [], False
@@ -86,7 +88,8 @@ def main() -> None:
                              "which has no wheel encoders)")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--robot", choices=["balance", "teeterbot"], default="balance",
+    parser.add_argument("--robot", choices=["balance", "teeterbot", "bridge"],
+                        default="balance",
                         help="plant the teacher was trained on")
     parser.add_argument("--out", default="results/distill_history.csv")
     parser.add_argument("--save", default="models/distill_gainnet.pt")
@@ -98,15 +101,18 @@ def main() -> None:
 
     from stable_baselines3 import PPO
     teacher = PPO.load(args.model, device="cpu")
-    env_kwargs = {}
+    env_cls, env_kwargs = BalanceEnv, {}
     if args.robot == "teeterbot":
         from balance_env import SimConfig, teeterbot_params
         env_kwargs = {
             "robot": teeterbot_params(),
             "cfg": SimConfig(gain_ranges=((0.0, 25.0), (0.0, 2.0), (0.0, 5.0))),
         }
+    elif args.robot == "bridge":
+        from bridge_env import BridgeEnv
+        env_cls = BridgeEnv
     per_episode, span = collect(teacher, args.episodes + args.val_episodes,
-                               env_kwargs=env_kwargs)
+                                env_kwargs=env_kwargs, env_cls=env_cls)
     train_eps = per_episode[: args.episodes]
     val_eps = per_episode[args.episodes:]
 
