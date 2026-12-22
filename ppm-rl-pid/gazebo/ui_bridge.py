@@ -129,12 +129,10 @@ class BridgeState:
         if "arm" in data:
             arm = data["arm"]
             new_armed = arm is True or arm in (1, "true", "1")
-            if self.armed and not new_armed:
-                self._send_reset()  # disarm = robot back to the middle, upright
+            if new_armed and not self.armed:
+                self._send_reset()  # arm = start from the initial state (middle, upright)
             self.set_armed(new_armed)
         if "reboot" in data:
-            if self.armed:
-                self._send_reset()
             self.set_armed(False)
             replies.append({"console": "[INFO] Gazebo bridge: reboot -> disarmed (no restart)"})
         if "cli" in data:
