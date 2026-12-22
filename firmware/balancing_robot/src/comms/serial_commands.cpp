@@ -1,5 +1,6 @@
 #include "../config/settings.h"  // FIRST: macros used by serial_commands.h (#if guards)
 #include "serial_commands.h"
+#include "../system/csv_log.h"
 #include "../control/motor_control.h"  // stopMotors()
 #include "../control/pid_controller.h"  // speed setpoints
 #include "../control/cascade_pid_controller.h"  // cascade externs (when enabled)
@@ -117,6 +118,14 @@ void printWelcomeBanner() {
   Serial.println("  debug led      - Toggle RGB cycle (link LED resumes after)");
   Serial.println("  debug nvs      - Dump raw NVS namespaces (pins/wifi/calib keys)");
   Serial.println("  debug ws       - Toggle WebSocket message log (default OFF)");
+  Serial.println("\nCSV Log (ring buffer -> NVS):");
+  Serial.println("  log on/off     - Start/stop CSV telemetry recording");
+  Serial.println("  log rate <ms>  - Sampling period (10-1000ms, default 100)");
+  Serial.println("  log status     - Show state + buffered line count");
+  Serial.println("  log dump       - Print the buffered CSV");
+  Serial.println("  log save       - Persist the buffer to NVS");
+  Serial.println("  log load       - Restore the buffer saved in NVS");
+  Serial.println("  log clear      - Empty the buffer");
   Serial.println("\nWiFi & OTA Commands:");
   Serial.println("  wifi/wifi_status - Show WiFi status (passwords masked)");
   Serial.println("  wifi show      - Show WiFi config + NVS/defaults source");
@@ -962,6 +971,45 @@ static void dispatchSerialLine(String raw) {
     }
     else if (command == "debug nvs") {
       printNvsDebugToSerial();
+    }
+    else if (command == "log on") {
+      csvLogSetEnabled(true);
+      Serial.printf("[LOG] recording every %lums (ring of %d)\n",
+                    (unsigned long)csvLogPeriod(), CSV_LOG_CAPACITY);
+    }
+    else if (command == "log off") {
+      csvLogSetEnabled(false);
+      Serial.printf("[LOG] stopped - %d lines buffered\n", csvLogCount());
+    }
+    else if (command == "log status") {
+      Serial.printf("[LOG] %s | period %lums | %d/%d lines\n",
+                    csvLogEnabled() ? "RECORDING" : "idle",
+                    (unsigned long)csvLogPeriod(), csvLogCount(), CSV_LOG_CAPACITY);
+    }
+    else if (command.startsWith("log rate ")) {
+      csvLogSetPeriod((uint32_t)command.substring(9).toInt());
+      Serial.printf("[LOG] period %lums (saved to NVS)\n", (unsigned long)csvLogPeriod());
+    }
+    else if (command == "log dump") {
+      csvLogDump();
+    }
+    else if (command == "log save") {
+      if (csvLogSaveToNVS()) {
+        Serial.printf("[LOG] saved %d lines to NVS\n", csvLogCount());
+      } else {
+        Serial.println("[LOG] save FAILED (empty buffer or NVS full)");
+      }
+    }
+    else if (command == "log load") {
+      if (csvLogLoadFromNVS()) {
+        Serial.printf("[LOG] restored %d lines from NVS\n", csvLogCount());
+      } else {
+        Serial.println("[LOG] load FAILED (nothing saved)");
+      }
+    }
+    else if (command == "log clear") {
+      csvLogClear();
+      Serial.println("[LOG] cleared");
     }
     else if (handlePIDCommand(command)) {
       // PID-tuning sub-commands (see serial_pid_commands.cpp)

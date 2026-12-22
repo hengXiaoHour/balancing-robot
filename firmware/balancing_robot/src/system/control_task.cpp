@@ -1,4 +1,5 @@
 #include "control_task.h"
+#include "csv_log.h"
 
 // Definitions live here (were in balancing_robot.ino); externs in control_task.h
 // (controlLoopRunning was dead — declared, never read — deleted)
@@ -224,6 +225,11 @@ void controlLoopTask(void *pvParameters) {
       } else {
         stopMotors();
       }
+
+      // Rolling CSV telemetry for tuning (no-op unless "log on" was issued).
+      csvLogSample(millis(), filtered_pitch, pitch_setpoint,
+                   pidOutput_Left, pidOutput_Right,
+                   KP_Pitch, KI_Pitch, KD_Pitch);
 
       loopTimeMs = millis() - loopStart;
       loopTimeUs = loopTimeMs * 1000UL;

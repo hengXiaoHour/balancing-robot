@@ -51,6 +51,11 @@ in NVS via the serial CLI — `settings.h` holds seed defaults only.
 Handy serial commands: `status`, `load`, `reset_pid`, `i2c_scan`,
 `abort setup`, `reboot`. Type `help` on the robot for the full list.
 
+Tuning capture: `log on` starts a rolling CSV log (`t_ms,pitch,setpoint,
+pwm_left,pwm_right,kp,ki,kd`, 100 lines by default, `log rate <ms>` changes
+the period), `log save` persists it to NVS, and `log load` + `log dump`
+print it back after a reboot - copy the dump into a CSV to analyze the run.
+
 ## Web UI
 
 Dark HUD theme, four tabs. Served by the robot itself on port 80 —
