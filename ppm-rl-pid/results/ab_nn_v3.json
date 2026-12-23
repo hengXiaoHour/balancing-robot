@@ -1,0 +1,55 @@
+{
+  "label": "nn_v3",
+  "falls": 5,
+  "skipped": 0,
+  "phases": [
+    {
+      "phase": "stand",
+      "fell": false,
+      "fell_at_s": null,
+      "peak_deg": 21.01,
+      "rms_deg": 5.99,
+      "final_deg": 21.01
+    },
+    {
+      "phase": "back_forth",
+      "fell": true,
+      "fell_at_s": 1.9,
+      "peak_deg": 38.65,
+      "rms_deg": 13.42,
+      "final_deg": 38.65
+    },
+    {
+      "phase": "steps",
+      "fell": true,
+      "fell_at_s": 1.7,
+      "peak_deg": 34.4,
+      "rms_deg": 13.09,
+      "final_deg": 34.4
+    },
+    {
+      "phase": "hold_fwd_bwd",
+      "fell": true,
+      "fell_at_s": 0.3,
+      "peak_deg": 38.91,
+      "rms_deg": 29.55,
+      "final_deg": -38.91
+    },
+    {
+      "phase": "yaw",
+      "fell": true,
+      "fell_at_s": 2.7,
+      "peak_deg": 31.25,
+      "rms_deg": 9.03,
+      "final_deg": 31.25
+    },
+    {
+      "phase": "stress",
+      "fell": true,
+      "fell_at_s": 0.9,
+      "peak_deg": 30.51,
+      "rms_deg": 16.16,
+      "final_deg": 30.51
+    }
+  ]
+}

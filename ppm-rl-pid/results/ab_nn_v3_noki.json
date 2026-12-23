@@ -1,0 +1,55 @@
+{
+  "label": "nn_v3_noki",
+  "falls": 0,
+  "skipped": 0,
+  "phases": [
+    {
+      "phase": "stand",
+      "fell": false,
+      "fell_at_s": null,
+      "peak_deg": 0.0,
+      "rms_deg": 0.0,
+      "final_deg": -0.0
+    },
+    {
+      "phase": "back_forth",
+      "fell": false,
+      "fell_at_s": null,
+      "peak_deg": 4.32,
+      "rms_deg": 1.69,
+      "final_deg": -0.63
+    },
+    {
+      "phase": "steps",
+      "fell": false,
+      "fell_at_s": null,
+      "peak_deg": 3.75,
+      "rms_deg": 1.7,
+      "final_deg": -0.6
+    },
+    {
+      "phase": "hold_fwd_bwd",
+      "fell": false,
+      "fell_at_s": null,
+      "peak_deg": 3.31,
+      "rms_deg": 1.0,
+      "final_deg": -0.22
+    },
+    {
+      "phase": "yaw",
+      "fell": false,
+      "fell_at_s": null,
+      "peak_deg": 2.85,
+      "rms_deg": 0.84,
+      "final_deg": -0.71
+    },
+    {
+      "phase": "stress",
+      "fell": false,
+      "fell_at_s": null,
+      "peak_deg": 4.44,
+      "rms_deg": 2.89,
+      "final_deg": -4.44
+    }
+  ]
+}

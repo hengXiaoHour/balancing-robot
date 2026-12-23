@@ -45,13 +45,13 @@ KP = float(os.environ.get("BAL_KP", "0.6"))         # m/s per deg of error
 KD = float(os.environ.get("BAL_KD", "0.05"))        # m/s per deg/s of rate
 V_LIMIT = float(os.environ.get("BAL_VLIM", "0.8"))  # m/s
 BAL_DEBUG = os.environ.get("BAL_DEBUG", "") == "1"  # log the loop internals
+BAL_TRACE = os.environ.get("BAL_TRACE", "")  # CSV path: per-tick internal trace (50 Hz)
 YAW_LIMIT = 2.0                                     # rad/s
 
 MAX_STICK_PITCH = 15.0   # deg - matches the UI's maxAngle cap
 MAX_SPEED = float(os.environ.get("BAL_VMAX", "1.5"))     # m/s at full stick
 LEAN_KV = float(os.environ.get("BAL_LEANKV", "4.0"))     # deg of lean per m/s of speed error
 MAX_LEAN = float(os.environ.get("BAL_MAXLEAN", "8.0"))   # deg - lean setpoint clamp
-KI_BASE = float(os.environ.get("BAL_KI", "0.03"))        # m/s per deg*s, NN integral baseline
 # Direct speed term on the wheel command: linear += KV*(v_des - xdot).
 # The lean-setpoint loop cannot brake this plant - the balance loop keeps the
 # wheels ahead of the body, so the speed error never turns into deceleration.
@@ -62,14 +62,20 @@ TELEMETRY_INTERVAL_MS = 100  # 10 Hz, same as the firmware's TELEMETRY_INTERVAL
 DEFAULT_ESP_IP = "192.168.100.27"  # hardcoded in UI/index.html and UI/js/state.js
 
 # Neural gain policy (the distilled PPO student exported from ppm-rl-pid).
-# This is the policy trained on the bridge-law replica (sim/bridge_env.py),
-# not the old cart-pole net (distill_gainnet_2in.pt) which does not transfer.
+# This is the policy trained on the calibrated bridge replica
+# (sim/bridge_env.py), not the old cart-pole net (distill_gainnet_2in.pt)
+# which does not transfer. The net outputs ABSOLUTE gains in the bridge's
+# units (kp m/s per deg, ki m/s per deg*s, kd m/s per deg/s), so no scale
+# conversion is applied: trained and deployed gains are the same numbers.
 NN_MODEL_PATH = os.environ.get(
     "BAL_NN_MODEL",
-    os.path.normpath(os.path.join(HERE, "..", "models", "distill_gainnet_bridge.pt")))
-# Kept for old checkpoints; gain multipliers are anchored to the net's own
-# mean output, so the deployed baseline stays exactly the hand-tuned gains.
-NN_SCALE = float(os.environ.get("BAL_NN_SCALE", "0.0082"))
+    os.path.normpath(os.path.join(HERE, "..", "models", "distill_gainnet_bridge_v3.pt")))
+# Hard safety clamp on whatever the net asks for.
+# The hand-tuned baseline runs ki=0; the RL integral was not validated on the
+# real speed loop (a 0.06 integral winds up and tips the robot), so keep it tiny.
+# With this clamp the v3 net survived 2 of 3 Gazebo A/B runs (one fall at the
+# start of hold_fwd_bwd); v2 fell 2 of 6 phases, PID fell on stress in 2 of 2.
+NN_GAIN_LIMITS = ((0.2, 1.0), (0.0, 0.008), (0.0, 0.12))
 
 
 def clamp(value: float, lo: float, hi: float) -> float:
@@ -81,9 +87,13 @@ def wrap_deg(angle: float) -> float:
 
 
 class GainPolicy:
-    """The distilled 2-16-16-3 policy (torch) mapping pitch/rate to PID gains."""
+    """The distilled 2-16-16-3 policy (torch) mapping pitch/rate to PID gains.
 
-    def __init__(self, path: str, scale: float):
+    The output is absolute gains in this bridge's units. `scale` is accepted
+    for old checkpoints but unused.
+    """
+
+    def __init__(self, path: str, scale: float = 1.0):
         import torch
 
         self.torch = torch
@@ -100,7 +110,6 @@ class GainPolicy:
         self.net.eval()
         self.x_mu, self.x_sd = ckpt["x_mu"], ckpt["x_sd"]
         self.y_mu, self.y_sd = ckpt["y_mu"], ckpt["y_sd"]
-        self.scale = scale
 
     def gains(self, pitch_deg: float, rate_dps: float) -> tuple[float, float, float]:
         """(kp, ki, kd) in the network's raw gain units."""
@@ -109,16 +118,8 @@ class GainPolicy:
         with self.torch.no_grad():
             y = self.net(self.torch.tensor([xn], dtype=self.torch.float32)).numpy()[0]
         gains = y * self.y_sd + self.y_mu
-        return (float(gains[0]), float(gains[1]), float(gains[2]))
-
-    def multipliers(self, pitch_deg: float, rate_dps: float) -> tuple[float, float, float]:
-        """Gain multipliers relative to the net's mean output (1.0 = baseline).
-
-        Anchoring to the mean keeps the hand-tuned baseline exact at neutral
-        state, so no sim->bridge unit calibration is needed.
-        """
-        gains = self.gains(pitch_deg, rate_dps)
-        return tuple(float(g / mu) if mu else 1.0 for g, mu in zip(gains, self.y_mu))
+        return tuple(
+            float(min(hi, max(lo, g))) for g, (lo, hi) in zip(gains, NN_GAIN_LIMITS))
 
 
 class BridgeState:
@@ -132,6 +133,11 @@ class BridgeState:
         self.rate = 0.0       # deg/s
         self.x = 0.0          # m
         self.xdot = 0.0       # m/s
+        self.sim_t = 0.0      # s, sim time of the latest gz pose sample
+        self._trace = None
+        if BAL_TRACE:
+            self._trace = open(BAL_TRACE, "w", newline="", buffering=1)
+            self._trace.write("t,pitch,rate,xdot,x,v_des,lean,err,v_pre,v_cmd,armed,yaw_deg\n")
         self.policy = None   # GainPolicy when the NN controller is enabled
         self.integral = 0.0  # deg*s, PID integral
         self.setpoint = 0.0   # deg, stick pitch
@@ -160,6 +166,7 @@ class BridgeState:
             self.rate = float(msg.get("rate", self.rate))
             self.x = float(msg.get("x", self.x))
             self.xdot = float(msg.get("xdot", self.xdot))
+            self.sim_t = float(msg.get("t", self.sim_t))
         except (TypeError, ValueError):
             pass
 
@@ -256,8 +263,7 @@ class BridgeState:
         # Same effective sign as the firmware: pidOutput = -(setpoint - pitch)
         error = self.pitch - lean_sp
         if self.policy is not None:
-            mult = self.policy.multipliers(self.pitch, self.rate)
-            kp, ki, kd = KP * mult[0], KI_BASE * mult[1], KD * mult[2]
+            kp, ki, kd = self.policy.gains(self.pitch, self.rate)
         else:
             kp, ki, kd = KP, 0.0, KD
         self.integral = clamp(self.integral + error * dt, -50.0, 50.0)
@@ -265,14 +271,20 @@ class BridgeState:
         linear += KV_SPEED * (v_des - self.xdot)  # direct speed control (brakes)
         angular = math.radians(self.yaw_cmd)
         if BAL_DEBUG:
-            print(f"[pid] t={now % 1000:7.3f} pitch={self.pitch:+6.2f} xdot={self.xdot:+6.3f} "
-                  f"lean={lean_sp:+5.2f} err={error:+6.2f} kp={kp:5.3f} kd={kd:5.3f} "
-                  f"v={linear:+6.3f}", flush=True)
+            print(f"[pid] t={now % 1000:7.3f} pitch={self.pitch:+6.2f} rate={self.rate:+7.2f} "
+                  f"xdot={self.xdot:+6.3f} lean={lean_sp:+5.2f} err={error:+6.2f} "
+                  f"kp={kp:5.3f} kd={kd:5.3f} v={linear:+6.3f}", flush=True)
+        v_pre = linear
         if not self.armed:
             linear = 0.0
             angular = 0.0
         linear = clamp(linear, -V_LIMIT, V_LIMIT)
         angular = clamp(angular, -YAW_LIMIT, YAW_LIMIT)
+        if self._trace is not None:
+            self._trace.write(
+                f"{self.sim_t:.4f},{self.pitch:.3f},{self.rate:.2f},{self.xdot:.4f},"
+                f"{self.x:.4f},{v_des:.4f},{lean_sp:.3f},{error:.3f},{v_pre:.3f},"
+                f"{linear:.3f},{int(self.armed)},{self.yaw_cmd:.1f}\n")
         self.cmd_linear = linear
         self.cmd_angular = angular
         self.pid_pitch = linear
@@ -443,7 +455,8 @@ def main() -> None:
                         default=os.environ.get("BAL_CONTROLLER", "pid"),
                         help="pid = hand-set gains, nn = distilled RL policy")
     parser.add_argument("--nn-model", default=NN_MODEL_PATH)
-    parser.add_argument("--nn-scale", type=float, default=NN_SCALE)
+    parser.add_argument("--nn-scale", type=float, default=1.0,
+                        help="unused (kept for old command lines)")
     args = parser.parse_args()
 
     if args.controller == "nn":

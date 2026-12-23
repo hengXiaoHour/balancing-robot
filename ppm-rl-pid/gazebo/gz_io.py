@@ -58,6 +58,7 @@ class GzIo:
         self._rate = 0.0  # deg/s
         self._x = 0.0  # m
         self._xdot = 0.0  # m/s
+        self._t = 0.0  # s, sim time of the last pose sample
         self._prev_x = None
         self._prev_t = None
         self.running = True
@@ -78,6 +79,7 @@ class GzIo:
             now = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
             with self._lock:
                 self._x = x
+                self._t = now
                 if self._prev_x is not None and now > self._prev_t:
                     raw = (x - self._prev_x) / (now - self._prev_t)
                     self._xdot += XDOT_ALPHA * (raw - self._xdot)
@@ -92,24 +94,34 @@ class GzIo:
         reset {model_only: true} does not restore the pose, so we set the
         model pose directly instead.
         """
-        try:
-            res = subprocess.run(
-                ["gz", "service", "-s", "/world/balance/set_pose",
-                 "--reqtype", "gz.msgs.Pose",
-                 "--reptype", "gz.msgs.Boolean",
-                 "--timeout", "500",
-                 "--req", 'name: "teeterbot", position: {z: 0.01}, orientation: {w: 1.0}'],
-                capture_output=True, timeout=5,
-            )
+        # The service call sometimes returns before the pose is applied (the
+        # trace showed a fallen robot still reporting -86 deg after a "reset"),
+        # so retry a few times and check the IMU between attempts.
+        for attempt in range(3):
+            try:
+                res = subprocess.run(
+                    ["gz", "service", "-s", "/world/balance/set_pose",
+                     "--reqtype", "gz.msgs.Pose",
+                     "--reptype", "gz.msgs.Boolean",
+                     "--timeout", "500",
+                     "--req", 'name: "teeterbot", position: {z: 0.01}, orientation: {w: 1.0}'],
+                    capture_output=True, timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"[gz_io] robot reset failed: {exc}", flush=True)
+                return
             self.pub.publish(Twist())  # brake the wheels right after the teleport
             with self._lock:  # the teleport is not real motion - drop the speed estimate
                 self._prev_x = None
                 self._x = 0.0
                 self._xdot = 0.0
-            print(f"[gz_io] robot reset rc={res.returncode} out={res.stdout.strip()!r} "
-                  f"err={res.stderr.strip()!r}", flush=True)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            print(f"[gz_io] robot reset failed: {exc}", flush=True)
+                pitch = self._pitch
+            print(f"[gz_io] robot reset attempt {attempt + 1} rc={res.returncode} "
+                  f"out={res.stdout.strip()!r} err={res.stderr.strip()!r} "
+                  f"pitch={pitch:+.1f}", flush=True)
+            if abs(pitch) < 20.0:
+                return
+            time.sleep(0.1)
 
     def _publish_command(self, line: bytes) -> None:
         line = line.strip()
@@ -186,6 +198,7 @@ class GzIo:
                         "rate": round(self._rate, 2),
                         "x": round(self._x, 4),
                         "xdot": round(self._xdot, 4),
+                        "t": round(self._t, 4),
                     }) + "\n"
             if sock is not None:
                 try:
