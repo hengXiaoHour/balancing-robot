@@ -47,6 +47,12 @@ def pitch_from_quat(q) -> float:
     return math.asin(max(-1.0, min(1.0, s)))
 
 
+def yaw_from_quat(q) -> float:
+    """Yaw (rad) about the z axis from a quaternion."""
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                      1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
 class GzIo:
     def __init__(self) -> None:
         self.node = Node()
@@ -56,10 +62,11 @@ class GzIo:
         self._sock = None
         self._pitch = 0.0  # deg
         self._rate = 0.0  # deg/s
-        self._x = 0.0  # m
-        self._xdot = 0.0  # m/s
+        self._x = 0.0  # m (world x, display only)
+        self._xdot = 0.0  # m/s, BODY-forward speed
         self._t = 0.0  # s, sim time of the last pose sample
         self._prev_x = None
+        self._prev_y = None
         self._prev_t = None
         self.running = True
 
@@ -73,17 +80,23 @@ class GzIo:
         for pose in msg.pose:
             if pose.name != MODEL_NAME:
                 continue
-            x = pose.position.x
-            if abs(x) > 50.0:  # a stale/parallel world stream interleaves on
-                continue      # this topic - the real robot stays near 0
+            x, y = pose.position.x, pose.position.y
+            if abs(x) > 50.0 or abs(y) > 50.0:  # a stale/parallel world stream
+                continue  # interleaves on this topic - the robot stays near 0
+            # The old estimate differentiated WORLD x, so when the robot yawed
+            # while moving, the speed reading swung with the heading and the
+            # bridge chased fake speed errors (the yaw-stick fall). Rotate the
+            # world displacement into the body frame with the pose yaw.
+            yaw = yaw_from_quat(pose.orientation)
             now = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
             with self._lock:
                 self._x = x
                 self._t = now
                 if self._prev_x is not None and now > self._prev_t:
-                    raw = (x - self._prev_x) / (now - self._prev_t)
+                    dx, dy = x - self._prev_x, y - self._prev_y
+                    raw = (dx * math.cos(yaw) + dy * math.sin(yaw)) / (now - self._prev_t)
                     self._xdot += XDOT_ALPHA * (raw - self._xdot)
-                self._prev_x = x
+                self._prev_x, self._prev_y = x, y
                 self._prev_t = now
 
     # ------------------------------------------------------------- tcp io
@@ -113,6 +126,7 @@ class GzIo:
             self.pub.publish(Twist())  # brake the wheels right after the teleport
             with self._lock:  # the teleport is not real motion - drop the speed estimate
                 self._prev_x = None
+                self._prev_y = None
                 self._x = 0.0
                 self._xdot = 0.0
                 pitch = self._pitch

@@ -205,7 +205,8 @@ function applyStickOutput() {
   // Negated: canvas Y is down-positive, lean target is forward-positive.
   state.pitch = -normY * maxRollPitchAngle * odFactor;
   state.roll = 0;
-  state.yaw = yawWithDeadzone(normX, normY, yawRate() * odFactor);
+  // Negated: positive Gazebo angular.z turns left, but stick right must yaw right.
+  state.yaw = -yawWithDeadzone(normX, normY, yawRate() * odFactor);
   state.throttle = state.armed ? 0.2 : 0;
   updateDisplay();
   drawStick();

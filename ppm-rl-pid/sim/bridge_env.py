@@ -2,8 +2,10 @@
 
 The bridge (gazebo/ui_bridge.py) runs at 50 Hz, in degrees:
 
-    v_des = stick / 15 * 1.5                      # stick in deg -> m/s target
-    lean  = clamp(4.0 * (v_des - xdot), +-8)      # outer speed loop
+    stick = lowpass(stick, 0.35)                  # 50 Hz smoothing
+    guard = clamp((10 - |pitch|) / 6, 0, 1)       # fade driving as it tilts
+    v_des = stick / 15 * 0.45 * guard             # stick in deg -> m/s target
+    lean  = clamp(4.0 * (v_des - xdot), +-5)      # outer speed loop
     err   = pitch - lean
     v_cmd = clamp(kp*err + ki*I + kd*rate, +-0.8) # balance loop (V_LIMIT)
     v_cmd += 0.3 * (v_des - xdot)                 # direct speed term (BAL_KV)
@@ -47,9 +49,16 @@ V_LIMIT = 0.8          # m/s, bridge output clamp (BAL_VLIM)
 KV_SPEED = 0.3         # m/s per m/s of speed error (BAL_KV)
 DELAY_TICKS = 1        # bridge ticks of actuation delay (fitted: 20 ms)
 MAX_STICK_PITCH = 15.0  # deg
-MAX_SPEED = 1.5        # m/s at full stick
+# Full stick must stay well below V_LIMIT: at 0.8 m/s the wheel servo has no
+# headroom left to accelerate and lean the body back, so the robot tips
+# forward at the speed cap (the "faster and faster then collapse" bug).
+MAX_SPEED = 0.45       # m/s at full stick (BAL_VMAX)
 LEAN_KV = 4.0          # deg of lean per m/s of speed error
-MAX_LEAN = 8.0         # deg
+MAX_LEAN = 5.0         # deg
+# Same input shaping as the bridge (gazebo/ui_bridge.py).
+STICK_SMOOTH = 0.35    # 50 Hz low-pass alpha on the stick
+GUARD_START = 4.0      # deg |pitch| where the driving request starts to fade
+GUARD_END = 10.0       # deg |pitch| where only balancing is left
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
@@ -68,13 +77,12 @@ class BridgeEnv:
         self.cfg = cfg or SimConfig(
             physics_dt=0.002,
             rl_step_dt=0.1,
-            episode_seconds=6.0,
+            episode_seconds=10.0,
             max_position_m=20.0,  # driving is the point - no arena wall
             # Absolute gains in the bridge's units; the hand-tuned baseline
-            # (0.6, 0.03, 0.05) sits inside the ranges. The upper bounds are
-            # the Gazebo-tested envelope: kp 1.2 falls on most maneuvers, the
-            # calibrated replica does not see that, so keep the bound at 0.8.
-            gain_ranges=((0.35, 0.8), (0.0, 0.06), (0.01, 0.09)),
+            # (0.6, 0.0, 0.05) sits inside the ranges. ki is capped at the
+            # bridge's clamp (0.008) so training matches deployment.
+            gain_ranges=((0.35, 0.8), (0.0, 0.008), (0.01, 0.09)),
         )
         self.bridge_dt = 0.02   # the real bridge ticks at 50 Hz
         self.rng = np.random.default_rng(seed)
@@ -84,14 +92,22 @@ class BridgeEnv:
 
     # ---------------------------------------------------------------- helpers
     def _stick_profile(self) -> None:
-        """Random piecewise-constant stick (deg) for this episode."""
+        """Adversarial full-range stick (deg) for this episode.
+
+        Includes holds at full stick, random partial values, zeros and fast
+        reversals (0.3-2.5 s segments) so the gains must survive any joystick
+        input the user can give.
+        """
         self._profile, t = [], 0.0
         while t < self.cfg.episode_seconds + 1.0:
-            # Keep the mix inside what the 0.8 m/s actuator clamp can handle:
-            # the calibrated plant falls on a sustained 1.0 m/s stick whatever
-            # the gains, so those episodes would only add noise.
-            stick = float(self.rng.choice([-5.0, -4.0, 0.0, 0.0, 4.0, 5.0, 8.0]))
-            dur = float(self.rng.uniform(1.0, 2.0))
+            r = float(self.rng.random())
+            if r < 0.25:
+                stick = 0.0
+            elif r < 0.55:
+                stick = float(self.rng.choice([-MAX_STICK_PITCH, MAX_STICK_PITCH]))
+            else:
+                stick = float(self.rng.uniform(-MAX_STICK_PITCH, MAX_STICK_PITCH))
+            dur = float(self.rng.uniform(0.3, 2.5))
             self._profile.append((t, t + dur, stick))
             t += dur
 
@@ -113,6 +129,8 @@ class BridgeEnv:
         self.x_dot = 0.0
         self.t = 0.0
         self.integral = 0.0
+        self.pitch_sp = 0.0   # smoothed stick, same as the bridge
+        self._v_eff = 0.0
         self._cmd_delay = [0.0] * (DELAY_TICKS + 1)
         self._stick_profile()
         return self._observe()
@@ -133,12 +151,17 @@ class BridgeEnv:
             # --- the bridge's 50 Hz PID (degrees, exactly as ui_bridge.py) ---
             pitch_deg = np.degrees(self.theta)
             rate_dps = np.degrees(self.theta_dot)
-            v_des = (self._stick() / MAX_STICK_PITCH) * MAX_SPEED
-            lean_sp = clamp(LEAN_KV * (v_des - self.x_dot), -MAX_LEAN, MAX_LEAN)
+            self.pitch_sp += STICK_SMOOTH * (self._stick() - self.pitch_sp)
+            guard = clamp((GUARD_END - abs(pitch_deg)) / (GUARD_END - GUARD_START),
+                          0.0, 1.0)
+            v_des = (self.pitch_sp / MAX_STICK_PITCH) * MAX_SPEED
+            v_eff = v_des * guard
+            self._v_eff = v_eff
+            lean_sp = clamp(LEAN_KV * (v_eff - self.x_dot), -MAX_LEAN, MAX_LEAN)
             error = pitch_deg - lean_sp
             self.integral = clamp(self.integral + error * self.bridge_dt, -50.0, 50.0)
             v_cmd = kp * error + ki * self.integral + kd * rate_dps
-            v_cmd += KV_SPEED * (v_des - self.x_dot)  # direct speed control
+            v_cmd += KV_SPEED * (v_eff - self.x_dot)  # direct speed control
             self._cmd_delay.append(clamp(v_cmd, -V_LIMIT, V_LIMIT))
             v_cmd = self._cmd_delay.pop(0)            # actuation delay
 
@@ -156,13 +179,13 @@ class BridgeEnv:
 
                 reward += (
                     1.0 * self.cfg.physics_dt
-                    - 4.0 * self.theta ** 2 * self.cfg.physics_dt
-                    - 0.3 * (self.x_dot - v_des) ** 2 * self.cfg.physics_dt
+                    - 8.0 * self.theta ** 2 * self.cfg.physics_dt
+                    - 0.2 * (self.x_dot - v_eff) ** 2 * self.cfg.physics_dt
                 )
                 if abs(self.theta) > self.cfg.max_tilt_rad \
                         or abs(self.x) > self.cfg.max_position_m:
                     done = True
-                    reward -= 1.0
+                    reward -= 10.0
                     break
             if done:
                 break
@@ -170,7 +193,8 @@ class BridgeEnv:
         self.t += self.cfg.rl_step_dt
         if self.t >= self.cfg.episode_seconds:
             done = True
-        info = {"gains": gains, "t": self.t, "stick": self._stick()}
+        info = {"gains": gains, "t": self.t, "stick": self._stick(),
+                "v_eff": self._v_eff}
         return self._observe(), float(reward), done, info
 
 

@@ -46,17 +46,37 @@ KD = float(os.environ.get("BAL_KD", "0.05"))        # m/s per deg/s of rate
 V_LIMIT = float(os.environ.get("BAL_VLIM", "0.8"))  # m/s
 BAL_DEBUG = os.environ.get("BAL_DEBUG", "") == "1"  # log the loop internals
 BAL_TRACE = os.environ.get("BAL_TRACE", "")  # CSV path: per-tick internal trace (50 Hz)
-YAW_LIMIT = 2.0                                     # rad/s
+# Wheel speed difference from the yaw stick. 0.8 rad/s (~46 deg/s) is inside
+# the range the A/B runs kept upright; 2.0 rad/s made one wheel run backward
+# and the robot tipped whenever the user held full yaw.
+YAW_LIMIT = float(os.environ.get("BAL_YAWRATE", "0.8"))  # rad/s
+# At high forward speed the same wheel difference is far more destabilising
+# (full forward + full yaw tipped the robot in 2.9 s), so fade yaw authority
+# out as the speed target rises. 0.85 = only 15% yaw left at full stick.
+YAW_SPEED_FALLOFF = float(os.environ.get("BAL_YAW_FALLOFF", "0.85"))
 
 MAX_STICK_PITCH = 15.0   # deg - matches the UI's maxAngle cap
-MAX_SPEED = float(os.environ.get("BAL_VMAX", "1.5"))     # m/s at full stick
+# Full stick must stay well below V_LIMIT: at 0.8 m/s the wheel servo has no
+# headroom left to accelerate and lean the body back, so the robot tips
+# forward at the speed cap (the "faster and faster then collapse" bug).
+# 0.45 m/s full stick survived 8/8 random-stick fuzz episodes on the PID bridge.
+MAX_SPEED = float(os.environ.get("BAL_VMAX", "0.45"))    # m/s at full stick
 LEAN_KV = float(os.environ.get("BAL_LEANKV", "4.0"))     # deg of lean per m/s of speed error
-MAX_LEAN = float(os.environ.get("BAL_MAXLEAN", "8.0"))   # deg - lean setpoint clamp
+# 8 deg of lean was too much for the NN balance loop to recover from;
+# 5 deg keeps a strong push without tipping.
+MAX_LEAN = float(os.environ.get("BAL_MAXLEAN", "5.0"))   # deg - lean setpoint clamp
 # Direct speed term on the wheel command: linear += KV*(v_des - xdot).
 # The lean-setpoint loop cannot brake this plant - the balance loop keeps the
 # wheels ahead of the body, so the speed error never turns into deceleration.
 KV_SPEED = float(os.environ.get("BAL_KV", "0.3"))        # m/s per m/s of speed error
 MAX_STICK_YAW = 200.0    # deg/s - matches the UI's yawRate cap
+# Stick low-pass (50 Hz alpha): softens a slam from full forward to full back.
+STICK_SMOOTH = float(os.environ.get("BAL_SMOOTH", "0.35"))
+# Tilt guard: when |pitch| rises above GUARD_START the stick's driving request
+# and yaw are faded out; above GUARD_END the controller only balances. This
+# makes the robot recover instead of chasing a lean target while tipping.
+GUARD_START = float(os.environ.get("BAL_GUARD_START", "4.0"))  # deg
+GUARD_END = float(os.environ.get("BAL_GUARD_END", "10.0"))    # deg
 PID_INTERVAL_MS = 20     # 50 Hz
 TELEMETRY_INTERVAL_MS = 100  # 10 Hz, same as the firmware's TELEMETRY_INTERVAL
 DEFAULT_ESP_IP = "192.168.100.27"  # hardcoded in UI/index.html and UI/js/state.js
@@ -140,11 +160,15 @@ class BridgeState:
             self._trace.write("t,pitch,rate,xdot,x,v_des,lean,err,v_pre,v_cmd,armed,yaw_deg\n")
         self.policy = None   # GainPolicy when the NN controller is enabled
         self.integral = 0.0  # deg*s, PID integral
-        self.setpoint = 0.0   # deg, stick pitch
-        self.yaw_cmd = 0.0    # deg/s, stick yaw
+        self.setpoint = 0.0   # deg, stick pitch (raw UI value)
+        self.yaw_cmd = 0.0    # deg/s, stick yaw (raw UI value)
+        self.pitch_sp = 0.0   # deg, smoothed stick pitch actually used
+        self.yaw_sp = 0.0     # deg/s, smoothed yaw actually used
         self.roll_cmd = 0.0
         self.throttle = 0.0
         self.armed = False
+        self._ready = False   # arm handshake: wait for an upright post-reset robot
+        self._upright_ticks = 0
         self.yaw_angle = 0.0  # integrated from the commanded yaw rate (display)
         self.cmd_linear = 0.0
         self.cmd_angular = 0.0
@@ -171,7 +195,19 @@ class BridgeState:
             pass
 
     def set_armed(self, armed: bool) -> None:
+        was_armed = self.armed
         self.armed = bool(armed)
+        if not self.armed:
+            self._ready = False
+            self._upright_ticks = 0
+            self.integral = 0.0  # do not wind up on a fallen/disarmed robot
+        elif not was_armed:
+            # Arming sends a world reset; keep the motors off until the robot
+            # reports upright for a few ticks, or the first commands hit a
+            # robot that is still mid-teleport with a huge pitch error.
+            self._ready = False
+            self._upright_ticks = 0
+            self.integral = 0.0
 
     def _send_reset(self) -> None:
         """Ask gz_io to reset the Gazebo world (robot back to the origin, upright)."""
@@ -179,6 +215,9 @@ class BridgeState:
         # the world reset zeroes the real velocities - drop our stale estimate too
         self.x = 0.0
         self.xdot = 0.0
+        self.integral = 0.0
+        self.pitch_sp = 0.0
+        self.yaw_sp = 0.0
         if self.gz_stream is not None:
             try:
                 self.gz_stream.write(json.dumps({"reset": True}).encode() + b"\n")
@@ -258,24 +297,45 @@ class BridgeState:
         # Outer velocity loop (Segway-style): the stick is a SPEED target; the
         # balance loop only sees a small lean setpoint. Without this the robot
         # keeps accelerating to hold a lean and eventually falls over.
-        v_des = (self.setpoint / MAX_STICK_PITCH) * MAX_SPEED
-        lean_sp = clamp(LEAN_KV * (v_des - self.xdot), -MAX_LEAN, MAX_LEAN)
+        if not self.armed or not self._ready:
+            self.pitch_sp = 0.0
+            self.yaw_sp = 0.0
+            if self.armed:
+                self._upright_ticks = (self._upright_ticks + 1
+                                       if abs(self.pitch) < 5.0 else 0)
+                if self._upright_ticks >= 10:  # 0.2 s upright, past any reset glitch
+                    self._ready = True
+        if not self.armed or not self._ready:
+            self.pitch_sp = 0.0
+            self.yaw_sp = 0.0
+        else:
+            self.pitch_sp += STICK_SMOOTH * (self.setpoint - self.pitch_sp)
+            self.yaw_sp += STICK_SMOOTH * (self.yaw_cmd - self.yaw_sp)
+        # Fade the driving request out as the robot tilts (1 = normal, 0 = balance only).
+        guard = clamp((GUARD_END - abs(self.pitch)) / (GUARD_END - GUARD_START), 0.0, 1.0)
+        v_des = (self.pitch_sp / MAX_STICK_PITCH) * MAX_SPEED
+        v_eff = v_des * guard
+        lean_sp = clamp(LEAN_KV * (v_eff - self.xdot), -MAX_LEAN, MAX_LEAN)
         # Same effective sign as the firmware: pidOutput = -(setpoint - pitch)
         error = self.pitch - lean_sp
         if self.policy is not None:
             kp, ki, kd = self.policy.gains(self.pitch, self.rate)
         else:
             kp, ki, kd = KP, 0.0, KD
-        self.integral = clamp(self.integral + error * dt, -50.0, 50.0)
+        if self.armed and self._ready:
+            self.integral = clamp(self.integral + error * dt, -50.0, 50.0)
+        else:
+            self.integral = 0.0
         linear = kp * error + ki * self.integral + kd * self.rate
-        linear += KV_SPEED * (v_des - self.xdot)  # direct speed control (brakes)
-        angular = math.radians(self.yaw_cmd)
+        linear += KV_SPEED * (v_eff - self.xdot)  # direct speed control (brakes)
+        yaw_scale = guard * (1.0 - YAW_SPEED_FALLOFF * min(1.0, abs(v_des) / MAX_SPEED))
+        angular = math.radians(self.yaw_sp) * yaw_scale
         if BAL_DEBUG:
             print(f"[pid] t={now % 1000:7.3f} pitch={self.pitch:+6.2f} rate={self.rate:+7.2f} "
                   f"xdot={self.xdot:+6.3f} lean={lean_sp:+5.2f} err={error:+6.2f} "
                   f"kp={kp:5.3f} kd={kd:5.3f} v={linear:+6.3f}", flush=True)
         v_pre = linear
-        if not self.armed:
+        if not self.armed or not self._ready:
             linear = 0.0
             angular = 0.0
         linear = clamp(linear, -V_LIMIT, V_LIMIT)
@@ -321,7 +381,7 @@ class BridgeState:
             "motor_right": round(self.motor_right, 1),
             "pid_pitch": round(self.pid_pitch, 3),
             "pid_yaw": round(self.pid_yaw, 1),
-            "armed": self.armed,
+            "armed": self.armed and self._ready,
             "throttle": round(self.throttle, 1),
             "battery": 12.0,          # no pack in Gazebo - a healthy level
             "loop_rate": round(self.loop_rate, 1),

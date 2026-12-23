@@ -26,8 +26,9 @@ ppm-rl-pid/
 │   ├── render_video.py    render episodes to MP4 for slides
 │   ├── record_trace.py    drive fixed maneuvers in Gazebo and log a CSV trace
 │   ├── calibrate_bridge.py fit the bridge replica to that trace (closed loop)
-│   └── ab_test.py         run the same maneuvers against the live bridge and
+│   ├── ab_test.py         run the same maneuvers against the live bridge and
 │                          report pitch peaks and falls (PID vs NN)
+│   └── fuzz_test.py       random full-range joystick fuzz against a live bridge
 ├── gazebo/                Gazebo Harmonic scene (runs via the Podman image) + the
 │                          firmware Web UI bridge (ui_bridge.py)
 └── results/               generated metrics (baseline_gains.json, ppo_history.csv,
@@ -90,6 +91,34 @@ Results with the default bridge gains (kp 0.6, kd 0.05, vlim 0.8, kv 0.3):
 `ui_bridge.py` now defaults to `distill_gainnet_bridge_v3.pt` and clamps the
 net's integral gain to 0.008 (the hand-tuned loop runs ki=0; a 0.06 integral
 winds up and tips the robot).
+
+## Joystick robustness (2026-12-23)
+
+The bridge now shapes the stick input so a random joystick cannot tip the robot:
+
+- stick low-pass (0.35 at 50 Hz) and a tilt guard that fades the driving
+  request and yaw out above 4 deg pitch (balance only above 10 deg)
+- full-stick speed target 0.45 m/s (well below the 0.8 m/s wheel clamp),
+  lean clamp 5 deg, yaw wheel-difference clamp 0.8 rad/s, faded at speed
+- `gz_io.py` estimates speed in the BODY frame, so yawing no longer creates a
+  fake speed error
+- arm handshake: motors stay off until the reset robot reports upright
+
+The same law is in `sim/bridge_env.py`, and v4 PPO (1M steps) was trained and
+distilled on it. Tested in Gazebo on the headless tuning instance:
+
+| Controller | A/B phases | A/B peak | Fuzz (8x8 s, seed 1) | Fuzz peak |
+|---|---|---|---|---|
+| PID (`BAL_KP=0.6`) | 6/6 | - | 0/8 falls | 5.7 deg |
+| NN v3 (`distill_gainnet_bridge_v3.pt`) | 6/6 | 3.2 deg | 0/8 falls | 3.5 deg |
+| NN v4 (`distill_gainnet_bridge_v4.pt`) | 6/6 | 9.0 deg | 1/8 falls | 35.4 deg |
+
+NN v4 does not transfer: at a positive pitch rate (tipping forward) the teacher
+and student drop kp to ~0.44 and kd to ~0.06, the wrong direction for recovery.
+The student also cannot see x/xdot, where the teacher likely used them. v3 is
+kept as the default. A/B runs: `results/ab_nnv3_guard.json`,
+`results/ab_nnv3_live.json`, `results/ab_nnv4.json`. Fuzz with
+`python tools/fuzz_test.py --port 8081 --episodes 8 --seconds 8 --mode mix`.
 
 ## Deployment
 
