@@ -69,6 +69,28 @@ MAX_LEAN = float(os.environ.get("BAL_MAXLEAN", "5.0"))   # deg - lean setpoint c
 # The lean-setpoint loop cannot brake this plant - the balance loop keeps the
 # wheels ahead of the body, so the speed error never turns into deceleration.
 KV_SPEED = float(os.environ.get("BAL_KV", "0.3"))        # m/s per m/s of speed error
+# Feedforward of the speed target on the wheel command: linear += FF*v_eff.
+# At FF=1 the wheels are commanded to the target speed directly, so the
+# steady-state speed equals the stick target without the lean loop's static
+# offset (the lean loop cannot hold a speed without also holding a lean).
+FF_SPEED = float(os.environ.get("BAL_FF", "0"))          # m/s per m/s of target
+# Speed-target slew limit (m/s^2): ramp the driving request instead of
+# stepping it, so a stick change becomes a gentle acceleration.
+SLEW = float(os.environ.get("BAL_SLEW", "0"))            # 0 = off
+# Low-pass alpha on the speed error that feeds the lean loop (1 = off).
+# The lean loop is the slow, oscillating part of the speed control; filtering
+# its input keeps it from chasing the wheel-speed ripple.
+LEAN_LP = float(os.environ.get("BAL_LEAN_LP", "1.0"))
+# Low-pass alpha on the pitch rate used by the gain policy and the kd term
+# (1 = off). The IMU rate is noisy at 50 Hz; raw rate * kd saturated the wheel
+# command 40% of the time and put 70-80% of the wheel-speed power in a 3-10 Hz
+# rock. 0.15 (tau ~ 130 ms) removed that rock entirely with 0/8 fuzz falls.
+RATE_LP = float(os.environ.get("BAL_RATE_LP", "0.15"))
+# Scale on the controller gains after the safety clamp (1 = as trained).
+# 0.6 keeps the pendulum stable (0.5 and below fell during forward dither)
+# while cutting the pitch rock; with RATE_LP 0.15 the A/B peak dropped from
+# 3.2-6.9 deg (v3 defaults) to 1.9 deg.
+GAIN_SCALE = float(os.environ.get("BAL_GAIN_SCALE", "0.6"))
 MAX_STICK_YAW = 200.0    # deg/s - matches the UI's yawRate cap
 # Stick low-pass (50 Hz alpha): softens a slam from full forward to full back.
 STICK_SMOOTH = float(os.environ.get("BAL_SMOOTH", "0.35"))
@@ -164,6 +186,9 @@ class BridgeState:
         self.yaw_cmd = 0.0    # deg/s, stick yaw (raw UI value)
         self.pitch_sp = 0.0   # deg, smoothed stick pitch actually used
         self.yaw_sp = 0.0     # deg/s, smoothed yaw actually used
+        self._lean_err = 0.0  # filtered (v_eff - xdot) feeding the lean loop
+        self._v_eff = 0.0     # slew-limited driving request
+        self._rate_f = 0.0    # filtered pitch rate used by the PID
         self.roll_cmd = 0.0
         self.throttle = 0.0
         self.armed = False
@@ -293,6 +318,8 @@ class BridgeState:
         dt = (now - self._last_tick) if self._last_tick else PID_INTERVAL_MS / 1000.0
         self._last_tick = now
         tic = time.perf_counter()
+        self._rate_f += RATE_LP * (self.rate - self._rate_f)
+        rate = self._rate_f
 
         # Outer velocity loop (Segway-style): the stick is a SPEED target; the
         # balance loop only sees a small lean setpoint. Without this the robot
@@ -300,6 +327,10 @@ class BridgeState:
         if not self.armed or not self._ready:
             self.pitch_sp = 0.0
             self.yaw_sp = 0.0
+            self._v_eff = 0.0
+            self._lean_err = 0.0
+            self._rate_f = 0.0
+            rate = 0.0
             if self.armed:
                 self._upright_ticks = (self._upright_ticks + 1
                                        if abs(self.pitch) < 5.0 else 0)
@@ -314,20 +345,30 @@ class BridgeState:
         # Fade the driving request out as the robot tilts (1 = normal, 0 = balance only).
         guard = clamp((GUARD_END - abs(self.pitch)) / (GUARD_END - GUARD_START), 0.0, 1.0)
         v_des = (self.pitch_sp / MAX_STICK_PITCH) * MAX_SPEED
-        v_eff = v_des * guard
-        lean_sp = clamp(LEAN_KV * (v_eff - self.xdot), -MAX_LEAN, MAX_LEAN)
+        v_raw = v_des * guard
+        if SLEW > 0.0:
+            self._v_eff += clamp(v_raw - self._v_eff, -SLEW * dt, SLEW * dt)
+        else:
+            self._v_eff = v_raw
+        v_eff = self._v_eff
+        self._lean_err += LEAN_LP * ((v_eff - self.xdot) - self._lean_err)
+        lean_sp = clamp(LEAN_KV * self._lean_err, -MAX_LEAN, MAX_LEAN)
         # Same effective sign as the firmware: pidOutput = -(setpoint - pitch)
         error = self.pitch - lean_sp
         if self.policy is not None:
-            kp, ki, kd = self.policy.gains(self.pitch, self.rate)
+            kp, ki, kd = self.policy.gains(self.pitch, rate)
         else:
             kp, ki, kd = KP, 0.0, KD
+        kp *= GAIN_SCALE
+        ki *= GAIN_SCALE
+        kd *= GAIN_SCALE
         if self.armed and self._ready:
             self.integral = clamp(self.integral + error * dt, -50.0, 50.0)
         else:
             self.integral = 0.0
-        linear = kp * error + ki * self.integral + kd * self.rate
+        linear = kp * error + ki * self.integral + kd * rate
         linear += KV_SPEED * (v_eff - self.xdot)  # direct speed control (brakes)
+        linear += FF_SPEED * v_eff                # speed feedforward
         yaw_scale = guard * (1.0 - YAW_SPEED_FALLOFF * min(1.0, abs(v_des) / MAX_SPEED))
         angular = math.radians(self.yaw_sp) * yaw_scale
         if BAL_DEBUG:

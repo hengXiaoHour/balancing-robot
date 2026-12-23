@@ -5,10 +5,15 @@ The bridge (gazebo/ui_bridge.py) runs at 50 Hz, in degrees:
     stick = lowpass(stick, 0.35)                  # 50 Hz smoothing
     guard = clamp((10 - |pitch|) / 6, 0, 1)       # fade driving as it tilts
     v_des = stick / 15 * 0.45 * guard             # stick in deg -> m/s target
-    lean  = clamp(4.0 * (v_des - xdot), +-5)      # outer speed loop
+    v_eff = slew(v_des, BAL_SLEW)                 # optional acceleration limit
+    lean  = clamp(4.0 * lp(v_eff - xdot), +-5)    # outer speed loop
     err   = pitch - lean
-    v_cmd = clamp(kp*err + ki*I + kd*rate, +-0.8) # balance loop (V_LIMIT)
-    v_cmd += 0.3 * (v_des - xdot)                 # direct speed term (BAL_KV)
+    v_cmd = clamp(kp*err + ki*I + kd*lp(rate), +-0.8)  # balance loop (V_LIMIT)
+    v_cmd += 0.3 * (v_eff - xdot)                 # direct speed term (BAL_KV)
+    v_cmd += FF * v_eff                          # speed feedforward (BAL_FF)
+
+`lp` is a 50 Hz low-pass (BAL_LEAN_LP / BAL_RATE_LP) and kp/ki/kd are scaled
+by BAL_GAIN_SCALE after the net's clamp.
 
 and Gazebo's DiffDrive turns v_cmd into wheel speeds - a velocity servo with
 an acceleration limit, NOT a force like BalanceEnv's cart-pole.
@@ -47,6 +52,7 @@ WHEEL_TAU = 0.0303     # s, wheel speed servo time constant (fitted)
 WHEEL_A_MAX = 33.04    # m/s^2, wheel acceleration limit (fitted)
 V_LIMIT = 0.8          # m/s, bridge output clamp (BAL_VLIM)
 KV_SPEED = 0.3         # m/s per m/s of speed error (BAL_KV)
+FF_SPEED = 0.0        # feedforward of the speed target (BAL_FF)
 DELAY_TICKS = 1        # bridge ticks of actuation delay (fitted: 20 ms)
 MAX_STICK_PITCH = 15.0  # deg
 # Full stick must stay well below V_LIMIT: at 0.8 m/s the wheel servo has no
@@ -55,6 +61,10 @@ MAX_STICK_PITCH = 15.0  # deg
 MAX_SPEED = 0.45       # m/s at full stick (BAL_VMAX)
 LEAN_KV = 4.0          # deg of lean per m/s of speed error
 MAX_LEAN = 5.0         # deg
+SLEW = 0.0             # m/s^2 speed-target slew limit (BAL_SLEW), 0 = off
+LEAN_LP = 1.0         # low-pass alpha on the lean speed error (BAL_LEAN_LP)
+RATE_LP = 0.15        # low-pass alpha on the pitch rate (BAL_RATE_LP), 1 = off
+GAIN_SCALE = 0.6      # scale on kp/ki/kd after the net's clamp (BAL_GAIN_SCALE)
 # Same input shaping as the bridge (gazebo/ui_bridge.py).
 STICK_SMOOTH = 0.35    # 50 Hz low-pass alpha on the stick
 GUARD_START = 4.0      # deg |pitch| where the driving request starts to fade
@@ -131,6 +141,8 @@ class BridgeEnv:
         self.integral = 0.0
         self.pitch_sp = 0.0   # smoothed stick, same as the bridge
         self._v_eff = 0.0
+        self._lean_err = 0.0
+        self._rate_f = 0.0
         self._cmd_delay = [0.0] * (DELAY_TICKS + 1)
         self._stick_profile()
         return self._observe()
@@ -142,6 +154,9 @@ class BridgeEnv:
             for a, (lo, hi) in zip(action, self.cfg.gain_ranges)
         ])
         kp, ki, kd = gains
+        kp *= GAIN_SCALE
+        ki *= GAIN_SCALE
+        kd *= GAIN_SCALE
         n_bridge = int(round(self.cfg.rl_step_dt / self.bridge_dt))
         n_phys = int(round(self.bridge_dt / self.cfg.physics_dt))
         reward = 0.0
@@ -150,18 +165,26 @@ class BridgeEnv:
         for _ in range(n_bridge):
             # --- the bridge's 50 Hz PID (degrees, exactly as ui_bridge.py) ---
             pitch_deg = np.degrees(self.theta)
-            rate_dps = np.degrees(self.theta_dot)
+            self._rate_f += RATE_LP * (np.degrees(self.theta_dot) - self._rate_f)
+            rate_dps = self._rate_f
             self.pitch_sp += STICK_SMOOTH * (self._stick() - self.pitch_sp)
             guard = clamp((GUARD_END - abs(pitch_deg)) / (GUARD_END - GUARD_START),
                           0.0, 1.0)
             v_des = (self.pitch_sp / MAX_STICK_PITCH) * MAX_SPEED
-            v_eff = v_des * guard
-            self._v_eff = v_eff
-            lean_sp = clamp(LEAN_KV * (v_eff - self.x_dot), -MAX_LEAN, MAX_LEAN)
+            v_raw = v_des * guard
+            if SLEW > 0.0:
+                self._v_eff += clamp(v_raw - self._v_eff,
+                                     -SLEW * self.bridge_dt, SLEW * self.bridge_dt)
+            else:
+                self._v_eff = v_raw
+            v_eff = self._v_eff
+            self._lean_err += LEAN_LP * ((v_eff - self.x_dot) - self._lean_err)
+            lean_sp = clamp(LEAN_KV * self._lean_err, -MAX_LEAN, MAX_LEAN)
             error = pitch_deg - lean_sp
             self.integral = clamp(self.integral + error * self.bridge_dt, -50.0, 50.0)
             v_cmd = kp * error + ki * self.integral + kd * rate_dps
             v_cmd += KV_SPEED * (v_eff - self.x_dot)  # direct speed control
+            v_cmd += FF_SPEED * v_eff                # speed feedforward
             self._cmd_delay.append(clamp(v_cmd, -V_LIMIT, V_LIMIT))
             v_cmd = self._cmd_delay.pop(0)            # actuation delay
 

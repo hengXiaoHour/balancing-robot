@@ -28,7 +28,8 @@ ppm-rl-pid/
 │   ├── calibrate_bridge.py fit the bridge replica to that trace (closed loop)
 │   ├── ab_test.py         run the same maneuvers against the live bridge and
 │                          report pitch peaks and falls (PID vs NN)
-│   └── fuzz_test.py       random full-range joystick fuzz against a live bridge
+│   ├── fuzz_test.py       random full-range joystick fuzz against a live bridge
+│   └── smooth_test.py     fixed forward/back/dither profile for feel + trace checks
 ├── gazebo/                Gazebo Harmonic scene (runs via the Podman image) + the
 │                          firmware Web UI bridge (ui_bridge.py)
 └── results/               generated metrics (baseline_gains.json, ppo_history.csv,
@@ -143,6 +144,48 @@ kept as the default. A/B runs: `results/ab_nnv3_guard.json`,
   had 0 falls, 6/6 phases and a 3.0 deg peak (`results/ab_nnv3_live.json`).
 - Fixed the yaw sign in `UI/js/stick.js`: `state.yaw` is now negated, so stick
   right turns right and stick left turns left.
+
+## Speed-loop smoothing (2026-12-23)
+
+Forward/back driving still felt jerky after the joystick robustness work, so the
+speed loop was measured and re-tuned on the headless tuning instance (50 Hz
+bridge trace via `BAL_TRACE`, fixed profile from `tools/smooth_test.py`).
+
+What the traces showed:
+
+- The wheel command spent most of its time at the +-0.8 m/s clamp: the `kd*rate`
+  term alone had std 1.9 m/s (40% of ticks saturated) because the net asks for
+  kd up to 0.09 m/s per deg/s while the IMU rate spikes to +-50 deg/s.
+- 70% of the wheel-speed power sat in a 3-10 Hz rock, and speed went p2p ~1 m/s
+  on a 0.12 m/s stick target.
+- The lean loop has the wrong static sense: `kp*LEAN_KV` (0.8*4) is much larger
+  than `KV` (0.3), so the net speed-feedback coefficient is positive. At zero
+  stick the robot kept rolling forward (1 m in 9.5 s).
+
+Roughly 40 parameter combinations were driven on the real tuning instance,
+each judged on a fixed stick profile plus 8x8 s random-stick fuzz: the
+lean/KV matrix, gain scale, rate low-pass, speed feedforward, target slew and
+lean-error low-pass. Lower lean with higher KV survived but ran away to the
+speed clamp (xdot 0.76 m/s on a 0.15 target, still moving forward while the
+stick asked for reverse). Feedforward and gain scale 0.5 and below fell during
+forward dither unless the rate was filtered.
+
+The winner keeps the gain structure but filters and scales what the net asks
+for (`BAL_GAIN_SCALE=0.6`, `BAL_RATE_LP=0.15`):
+
+| Forward hold | before | after |
+|---|---|---|
+| xdot std | 0.14 m/s | 0.03 m/s |
+| pitch rms | 0.70 deg | 0.32 deg |
+| 3-10 Hz share of xdot | 71% | 3% |
+| mean step of the wheel command | 0.37 m/s | 0.001 m/s |
+| A/B suite | 0-1 falls, peak 3.2-6.9 deg | 0 falls, peak 1.9 deg |
+| fuzz 8x8 s, seed 1 / seed 2 | 0/8 | 0/8 / 0/8 |
+
+New env knobs, all mirrored in `sim/bridge_env.py`: `BAL_SLEW` (speed-target
+slew limit), `BAL_LEAN_LP`, `BAL_FF` (speed feedforward), `BAL_RATE_LP` and
+`BAL_GAIN_SCALE`. The last two are on by default; the others are off.
+Evidence: `results/ab_nnv3_smooth.json`, traces in `/tmp/opencode/trace_*.csv`.
 
 ## Deployment
 
