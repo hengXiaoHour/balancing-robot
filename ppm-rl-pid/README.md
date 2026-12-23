@@ -120,6 +120,30 @@ kept as the default. A/B runs: `results/ab_nnv3_guard.json`,
 `results/ab_nnv3_live.json`, `results/ab_nnv4.json`. Fuzz with
 `python tools/fuzz_test.py --port 8081 --episodes 8 --seconds 8 --mode mix`.
 
+### Problems we were facing
+
+- Random or full-stick input tipped the robot, mostly on yaw and on full
+  forward + yaw. The old bridge sent the raw stick straight to the wheels.
+- Speed was estimated in the world frame. When the robot yawed, that estimate
+  showed a fake speed error, and the bridge fought it and fell.
+- Arming could start the motors before the reset robot was upright.
+- After the bridge fix, NN v4 still fell in the fuzz test (1/8), so v4 was not
+  made the default. NN v3 stayed as the default model.
+- In the UI, stick right made the robot yaw left. The UI sent positive yaw for
+  stick right, but positive `angular.z` in Gazebo turns left.
+
+### What we did
+
+- Added the input shaping, body-frame speed estimate and arm handshake listed
+  above in `gazebo/ui_bridge.py` and `gazebo/gz_io.py`, and copied the same
+  law into `sim/bridge_env.py`.
+- Trained and distilled v4 on the new bridge, tested PID, v3 and v4 with the
+  A/B test and the new `tools/fuzz_test.py`, and saved all runs in `results/`.
+- Restarted the live demo bridge with the new code and NN v3. The live A/B run
+  had 0 falls, 6/6 phases and a 3.0 deg peak (`results/ab_nnv3_live.json`).
+- Fixed the yaw sign in `UI/js/stick.js`: `state.yaw` is now negated, so stick
+  right turns right and stick left turns left.
+
 ## Deployment
 
 Learned gains are pushed to the robot over its serial PID CLI (`pid set ...`)
