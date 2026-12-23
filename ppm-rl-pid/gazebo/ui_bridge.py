@@ -62,11 +62,13 @@ TELEMETRY_INTERVAL_MS = 100  # 10 Hz, same as the firmware's TELEMETRY_INTERVAL
 DEFAULT_ESP_IP = "192.168.100.27"  # hardcoded in UI/index.html and UI/js/state.js
 
 # Neural gain policy (the distilled PPO student exported from ppm-rl-pid).
+# This is the policy trained on the bridge-law replica (sim/bridge_env.py),
+# not the old cart-pole net (distill_gainnet_2in.pt) which does not transfer.
 NN_MODEL_PATH = os.environ.get(
     "BAL_NN_MODEL",
-    os.path.normpath(os.path.join(HERE, "..", "models", "distill_gainnet_2in.pt")))
-# Sim gain units -> this bridge's PID units (calibrated so the net's mean
-# kp ~24.5 maps to the hand-tuned bridge kp ~0.2).
+    os.path.normpath(os.path.join(HERE, "..", "models", "distill_gainnet_bridge.pt")))
+# Kept for old checkpoints; gain multipliers are anchored to the net's own
+# mean output, so the deployed baseline stays exactly the hand-tuned gains.
 NN_SCALE = float(os.environ.get("BAL_NN_SCALE", "0.0082"))
 
 

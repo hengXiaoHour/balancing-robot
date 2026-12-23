@@ -96,7 +96,8 @@ def start() -> None:
                BAL_KP=os.environ.get("BAL_KP", "0.6"),
                BAL_KD=os.environ.get("BAL_KD", "0.05"),
                BAL_VLIM=os.environ.get("BAL_VLIM", "0.8"),
-               BAL_KV=os.environ.get("BAL_KV", "0.3"))
+               BAL_KV=os.environ.get("BAL_KV", "0.3"),
+               BAL_CONTROLLER=os.environ.get("BAL_CONTROLLER", "nn"))
     BRIDGE_LOG.parent.mkdir(parents=True, exist_ok=True)
     log = open(BRIDGE_LOG, "a")
     bridge = subprocess.Popen(
