@@ -46,6 +46,7 @@
 #include "src/system/prefs.h"
 #include "src/system/csv_log.h"
 #include "src/control/nn_gain.h"
+#include "src/control/speed_loop.h"
 #include "src/config/pins_live.h"
 #include "src/comms/wifi_creds.h"
 #include "src/system/battery.h"
@@ -98,6 +99,7 @@ void setup() {
   loadPIDFromPreferences();
   csvLogInit();
   nnGainInit();
+  speedLoopInit();
 
   if (!commsUseEspNow()) {
     initWiFi();
@@ -148,6 +150,10 @@ void loop() {
 #if ENABLE_SERIAL_COMMANDS_AND_STATUS
   handleSerialCommand();
 #endif
+
+  // Deferred NN auto-calibration work (NVS saves + result lines): runs here
+  // on Core 1 so the 1 kHz control loop never blocks on flash writes.
+  nnGainAutoService();
 
   updateMotorTest();
 

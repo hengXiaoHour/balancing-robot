@@ -13,9 +13,12 @@
 #include <cstdlib>
 
 #include "pid_controller.h"  // the REAL firmware header
+#include "nn_gain.h"
+#include "speed_loop.h"
 
 // ===== Shared globals normally defined by the firmware runtime =====
 // from src/system/state.cpp
+float trim_pitch = 0.0f, trim_roll = 0.0f;
 float pitch = 0.0f, roll = 0.0f, yaw = 0.0f;
 float pitch_final = 0.0f, roll_final = 0.0f;
 float pitch_setpoint = 0.0f, roll_setpoint = 0.0f, yaw_setpoint = 0.0f;
@@ -56,6 +59,10 @@ static void resetControlState() {
 
 int main() {
   std::printf("== native test: real firmware pid_controller.cpp ==\n");
+  // This suite tests the MANUAL PID path: the compile-time defaults for NN
+  // and the speed loop are ON, so switch both off explicitly.
+  nnGainSetEnabled(false);
+  speedLoopSetEnabled(false);
   std::printf("gains: KP_Pitch=%.3f KI_Pitch=%.3f KD_Pitch=%.3f  dt=%.4f s\n", KP_Pitch,
               KI_Pitch, KD_Pitch, dt);
 

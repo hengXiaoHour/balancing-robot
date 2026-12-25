@@ -1,6 +1,8 @@
 #ifndef NN_GAIN_H
 #define NN_GAIN_H
 
+#include <stddef.h>  // size_t (nnGainAutoStatus)
+
 // ===== On-device neural gain scheduling =====
 // A tiny distilled MLP (2-16-16-3, weights in nn_gain_weights.h) maps
 // [pitch, pitch rate] to (kp, ki, kd) for the pitch balance loop. It is the
@@ -78,5 +80,31 @@ void nnGainGet(float *kp, float *ki, float *kd);
 
 // Wheel-command clamp in firmware units (bridge V_LIMIT 0.8 m/s).
 float nnGainOutputLimit();
+
+// ===== On-robot auto calibration =====
+// "nn autotune": upward scale sweep (ultimate-gain style). Needs a scale that
+//   already stands. Waits for armed + |pitch| < 3 deg for 1 s, records a 2 s
+//   baseline (pitch std, pitch-rate RMS), then raises the scale 10% every
+//   1.5 s. Edge = pitch std or rate RMS > 2.5x baseline (with floors 0.2 deg /
+//   2 deg/s) or |pitch| > 12 deg -> restore the last good scale, save it.
+//   A fall or disarm restores the starting scale and saves nothing.
+//   Cap = 2x the starting scale. Needs the speed loop on to stand still.
+// "nn autotrim": learns trim_pitch. Needs NN on + the robot armed and upright
+//   (|pitch| < 5 deg for 2 s). Integrates the slow xdot estimate (passed in
+//   from speedLoopSlow()): trim += LEAN_KV * xdotSlow * dt / 2 s, clamped
+//   +-5 deg from the start value. Saves when |xdotSlow| < 0.03 m/s for 3 s;
+//   restores the start trim on |pitch| > 8 deg or disarm; 60 s wait timeout.
+// Both run at 50 Hz from nnGainAutoStep(); NVS writes and result lines are
+// deferred to nnGainAutoService() in loop() so the 1 kHz loop never blocks.
+enum NnAutoMode { NN_AUTO_OFF = 0, NN_AUTO_TUNE = 1, NN_AUTO_TRIM = 2 };
+
+bool nnGainAutoTuneStart();  // false when NN is off
+bool nnGainAutoTrimStart();  // false when NN is off
+void nnGainAutoStop();       // cancel, restore the start value
+NnAutoMode nnGainAutoActive();
+void nnGainAutoStep(float pitch_deg, float rate_dps, float xdot_slow, bool armed,
+                    float dt_s);
+void nnGainAutoService();                    // main loop: deferred NVS + prints
+void nnGainAutoStatus(char *buf, size_t n);  // one-line status for the CLI
 
 #endif

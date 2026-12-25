@@ -13,10 +13,14 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <Preferences.h>
+
 #include "nn_gain.h"
 #include "pid_controller.h"
+#include "speed_loop.h"
 
 // ===== Shared globals normally defined by the firmware runtime =====
+float trim_pitch = 0.0f, trim_roll = 0.0f;
 float pitch = 0.0f, roll = 0.0f, yaw = 0.0f;
 float pitch_final = 0.0f, roll_final = 0.0f;
 float pitch_setpoint = 0.0f, roll_setpoint = 0.0f, yaw_setpoint = 0.0f;
@@ -215,6 +219,112 @@ int main() {
   nnGainInit();  // store is now empty -> settings.h defaults
   CHECK(nnGainEnabled() && std::fabs(nnGainScale() - NN_DEFAULT_SCALE) < 1e-3f,
         "fresh boot must come up with the settings.h defaults");
+
+  // -------------------------------------------------------------------
+  // 6. "nn autotune": mocked balance metric that grows with the scale.
+  //    Plant: pitch = A(s) * sin(2*pi*3*t), A(s) = 0.3 deg * max(1, (s/2500)^6).
+  //    From 2000: candidates 2200, 2420, 2662, 2928 ... trip at 2928
+  //    (std or rate rms > 2.5x baseline) -> kept 2662, saved.
+  // -------------------------------------------------------------------
+  std::printf("\n[6] nn autotune (mocked wobble vs scale)\n");
+  nnGainSetEnabled(true);
+  nnGainSetScale(2000.0f);
+  CHECK(nnGainAutoTuneStart(), "autotune should start when NN is on");
+  {
+    const float dt = 0.02f;
+    float t = 0.0f;
+    float final_scale = 0.0f;
+    int steps = 0;
+    for (; steps < 5000 && nnGainAutoActive() == NN_AUTO_TUNE; ++steps) {
+      const float s = nnGainScale();
+      float rel = s / 2500.0f;
+      float amp_ratio = 1.0f;
+      if (rel > 1.0f) amp_ratio = std::pow(rel, 6.0f);
+      const float amp = 0.3f * amp_ratio;
+      const float pitch_m = amp * std::sin(2.0f * 3.14159265f * 3.0f * t);
+      const float rate_m = amp * (2.0f * 3.14159265f * 3.0f) *
+                           std::cos(2.0f * 3.14159265f * 3.0f * t);
+      nnGainAutoStep(pitch_m, rate_m, 0.0f, true, dt);
+      t += dt;
+    }
+    final_scale = nnGainScale();
+    std::printf("  finished after %.1f s at scale %.0f (want 2662)\n", t, final_scale);
+    CHECK(nnGainAutoActive() == NN_AUTO_OFF, "autotune did not finish");
+    CHECK(std::fabs(final_scale - 2662.0f) < 1.0f, "autotune kept %.0f, want 2662", final_scale);
+    nnGainAutoService();  // flush the deferred save
+    nnGainSetScale(1258.0f);  // clobber RAM, then reload from the (shim) NVS
+    nnGainInit();
+    CHECK(std::fabs(nnGainScale() - 2662.0f) < 1.0f, "autotune result not saved (reload %.0f)",
+          nnGainScale());
+  }
+
+  // 6b. abort on a fall: restore the start scale, save nothing.
+  std::printf("\n[6b] nn autotune abort on |pitch| > 12 deg\n");
+  nnGainSetScale(2000.0f);
+  CHECK(nnGainAutoTuneStart(), "autotune restart");
+  {
+    const float dt = 0.02f;
+    for (int i = 0; i < 80; ++i) nnGainAutoStep(0.2f, 0.0f, 0.0f, true, dt);  // 1.6 s settled
+    nnGainAutoStep(13.0f, 0.0f, 0.0f, true, dt);  // fall
+    CHECK(nnGainAutoActive() == NN_AUTO_OFF, "autotune must abort on a fall");
+    CHECK(std::fabs(nnGainScale() - 2000.0f) < 1e-2f, "abort must restore the start scale, got %.0f",
+          nnGainScale());
+    nnGainAutoService();
+    nnGainSetScale(1258.0f);
+    nnGainInit();
+    CHECK(std::fabs(nnGainScale() - 2662.0f) < 1.0f, "abort must not overwrite the saved scale");
+  }
+
+  // -------------------------------------------------------------------
+  // 7. "nn autotrim": mocked plant xdot_slow = K*(trim_true - trim).
+  //    Autotrim must move trim_pitch from 0 to trim_true = 5.0 deg, save it
+  //    to NVS ("mpu6050"/"trim_pitch"), and stop.
+  // -------------------------------------------------------------------
+  std::printf("\n[7] nn autotrim (mocked steady roll = K*(trim_true - trim))\n");
+  {
+    Preferences p;
+    p.begin("mpu6050", false);
+    p.remove("trim_pitch");
+    p.end();
+  }
+  nnGainSetScale(2516.0f);
+  trim_pitch = 0.0f;
+  const float trim_true = 5.0f, K = 0.2f;  // m/s of steady roll per deg of trim error
+  CHECK(nnGainAutoTrimStart(), "autotrim should start when NN is on");
+  {
+    const float dt = 0.02f;
+    float t = 0.0f;
+    int steps = 0;
+    for (; steps < 20000 && nnGainAutoActive() == NN_AUTO_TRIM; ++steps) {
+      const float xdot_slow = K * (trim_true - trim_pitch);
+      nnGainAutoStep(0.5f, 0.0f, xdot_slow, true, dt);  // upright, armed
+      t += dt;
+    }
+    std::printf("  finished after %.1f s: trim %.2f (want %.2f) [%d steps]\n", t, trim_pitch,
+                trim_true, steps);
+    CHECK(nnGainAutoActive() == NN_AUTO_OFF, "autotrim did not converge");
+    CHECK(std::fabs(trim_pitch - trim_true) < 0.4f, "autotrim ended at trim %.2f, want %.2f",
+          trim_pitch, trim_true);
+    nnGainAutoService();  // deferred NVS save
+    Preferences p;
+    p.begin("mpu6050", true);
+    const float saved = p.getFloat("trim_pitch", -999.0f);
+    p.end();
+    CHECK(std::fabs(saved - trim_pitch) < 1e-3f, "trim not saved (nvs %.2f, ram %.2f)", saved,
+          trim_pitch);
+  }
+
+  // 7b. abort: restore the start trim when the robot tips past 8 deg.
+  std::printf("\n[7b] nn autotrim abort on |pitch| > 8 deg\n");
+  trim_pitch = 1.0f;
+  CHECK(nnGainAutoTrimStart(), "autotrim restart");
+  for (int i = 0; i < 120; ++i) nnGainAutoStep(1.0f, 0.0f, 0.0f, true, 0.02f);  // 2.4 s upright
+  nnGainAutoStep(1.0f, 0.0f, 0.3f, true, 0.02f);   // starts moving
+  CHECK(trim_pitch != 1.0f, "autotrim should have started adapting");
+  nnGainAutoStep(9.0f, 0.0f, 0.3f, true, 0.02f);   // tips
+  CHECK(nnGainAutoActive() == NN_AUTO_OFF, "autotrim must abort when tipping");
+  CHECK(std::fabs(trim_pitch - 1.0f) < 1e-4f, "abort must restore the start trim, got %.3f",
+        trim_pitch);
 
   if (g_failures == 0) {
     std::printf("\nPASS: all checks passed\n");

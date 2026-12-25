@@ -2,6 +2,7 @@
 #include "serial_commands.h"
 #include "../system/csv_log.h"
 #include "../control/nn_gain.h"
+#include "../control/speed_loop.h"
 #include "../control/motor_control.h"  // stopMotors()
 #include "../control/pid_controller.h"  // speed setpoints
 #include "../control/cascade_pid_controller.h"  // cascade externs (when enabled)
@@ -134,6 +135,15 @@ void printWelcomeBanner() {
   Serial.println("  nn scale <val> - Gain scale, PWM per bridge gain unit [saved]");
   Serial.println("                   (default 1258 -> upright KP ~1000; set KP*/0.795)");
   Serial.println("  nn reset       - Clear saved NN state (back to defaults: on, 1258)");
+  Serial.println("  nn autotune    - Learn the scale: +10%/1.5s until wobble/edge, keep last good [saved]");
+  Serial.println("  nn autotrim    - Learn trim_pitch so the robot stands still [saved]");
+  Serial.println("  nn auto stop   - Cancel autotune/autotrim, restore start value");
+  Serial.println("  nn auto status - Progress of the running auto calibration");
+  Serial.println("\nIMU Speed Loop (bridge law, active in NN mode; needs 'nn on'):");
+  Serial.println("  speed on/off   - Enable/disable xdot estimate + speed terms [saved]");
+  Serial.println("  speed status   - xdot, lean setpoint, direct PWM, sign");
+  Serial.println("  speed sign <v> - +1/-1: flip IMU forward direction if push test is backwards [saved]");
+  Serial.println("  speed reset    - Clear saved speed state (back to defaults: on, +1)");
   Serial.println("\nWiFi & OTA Commands:");
   Serial.println("  wifi/wifi_status - Show WiFi status (passwords masked)");
   Serial.println("  wifi show      - Show WiFi config + NVS/defaults source");
@@ -1051,6 +1061,66 @@ static void dispatchSerialLine(String raw) {
       nnGainReset();
       Serial.printf("[NN] saved keys cleared - defaults: %s | scale %.2f\n",
                     nnGainEnabled() ? "on" : "off", nnGainScale());
+    }
+    else if (command == "nn autotune") {
+      if (!nnGainEnabled()) {
+        Serial.println("[AUTOTUNE] refused: NN is off ('nn on yes' first)");
+      } else if (!speedLoopEnabled()) {
+        Serial.println("[AUTOTUNE] refused: speed loop is off ('speed on' first, else the robot rolls)");
+      } else {
+        nnGainAutoTuneStart();
+        Serial.println("[AUTOTUNE] armed: stand it upright & armed; needs |pitch|<3 deg for 1 s, then 2 s baseline");
+      }
+    }
+    else if (command == "nn autotrim") {
+      if (!nnGainEnabled()) {
+        Serial.println("[AUTOTRIM] refused: NN is off ('nn on yes' first)");
+      } else if (!speedLoopEnabled()) {
+        Serial.println("[AUTOTRIM] refused: speed loop is off ('speed on' first)");
+      } else {
+        nnGainAutoTrimStart();
+        Serial.println("[AUTOTRIM] armed: stand it upright & armed; needs |pitch|<5 deg for 2 s");
+      }
+    }
+    else if (command == "nn auto stop" || command == "nn autotune stop" || command == "nn autotrim stop") {
+      nnGainAutoStop();
+      Serial.println("[AUTO] stop requested");
+    }
+    else if (command == "nn auto status" || command == "nn auto") {
+      char abuf[96];
+      nnGainAutoStatus(abuf, sizeof abuf);
+      Serial.printf("[AUTO] %s\n", abuf);
+    }
+    else if (command == "speed on") {
+      speedLoopSetEnabled(true);
+      speedLoopSave();
+      Serial.printf("[SPEED] on and saved (sign %+.0f)\n", speedLoopSign());
+    }
+    else if (command == "speed off") {
+      speedLoopSetEnabled(false);
+      speedLoopSave();
+      Serial.println("[SPEED] off and saved (speed terms 0, xdot estimate paused)");
+    }
+    else if (command == "speed status") {
+      Serial.printf("[SPEED] %s | sign %+.0f | xdot %+.3f m/s (slow %+.3f) | lean_sp %+.2f deg | direct %+.0f PWM\n",
+                    speedLoopEnabled() ? "ACTIVE" : "off", speedLoopSign(),
+                    speedLoopXdot(), speedLoopSlow(),
+                    nnGainEnabled() ? speedLoopLeanDeg() : 0.0f,
+                    nnGainEnabled() ? speedLoopDirectPwm() : 0.0f);
+    }
+    else if (command.startsWith("speed sign ")) {
+      if (speedLoopSetSign(command.substring(11).toFloat())) {
+        speedLoopSave();
+        Serial.printf("[SPEED] sign %+.0f (saved) - push the robot forward: xdot must read + \n",
+                      speedLoopSign());
+      } else {
+        Serial.println("[SPEED] rejected: sign must be +1 or -1");
+      }
+    }
+    else if (command == "speed reset") {
+      speedLoopReset();
+      Serial.printf("[SPEED] saved keys cleared - defaults: %s | sign %+.0f\n",
+                    speedLoopEnabled() ? "on" : "off", speedLoopSign());
     }
     else if (handlePIDCommand(command)) {
       // PID-tuning sub-commands (see serial_pid_commands.cpp)

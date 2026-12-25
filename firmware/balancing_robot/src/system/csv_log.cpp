@@ -62,14 +62,16 @@ int csvLogCount() {
 
 void csvLogSample(uint32_t t_ms, float pitch, float setpoint,
                   float pwm_left, float pwm_right,
-                  float kp, float ki, float kd) {
+                  float kp, float ki, float kd,
+                  float xdot, float lean_sp) {
   if (!s_enabled) return;
   if (t_ms - s_last_ms < s_period_ms) return;
   s_last_ms = t_ms;
 
   char buf[LEN];
-  snprintf(buf, LEN, "%lu,%.2f,%.2f,%.0f,%.0f,%.2f,%.2f,%.2f",
-           (unsigned long)t_ms, pitch, setpoint, pwm_left, pwm_right, kp, ki, kd);
+  snprintf(buf, LEN, "%lu,%.2f,%.2f,%.0f,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f",
+           (unsigned long)t_ms, pitch, setpoint, pwm_left, pwm_right, kp, ki, kd,
+           xdot, lean_sp);
 
   portENTER_CRITICAL(&s_mux);
   strncpy(s_lines[s_head], buf, LEN - 1);
@@ -86,7 +88,7 @@ void csvLogDump() {
   portEXIT_CRITICAL(&s_mux);
 
   Serial.printf("[LOG] %d lines, oldest first\n", count);
-  Serial.println("t_ms,pitch_deg,setpoint_deg,pwm_left,pwm_right,kp,ki,kd");
+  Serial.println("t_ms,pitch_deg,setpoint_deg,pwm_left,pwm_right,kp,ki,kd,xdot_mps,lean_sp_deg");
   int start = (head - count + CAP) % CAP;
   for (int i = 0; i < count; i++) {
     int idx = (start + i) % CAP;

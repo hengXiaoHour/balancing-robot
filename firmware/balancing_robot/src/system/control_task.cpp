@@ -1,6 +1,7 @@
 #include "control_task.h"
 #include "csv_log.h"
 #include "../control/nn_gain.h"
+#include "../control/speed_loop.h"
 
 // Definitions live here (were in balancing_robot.ino); externs in control_task.h
 // (controlLoopRunning was dead — declared, never read — deleted)
@@ -153,14 +154,30 @@ void controlLoopTask(void *pvParameters) {
         nnGainFilterRate(gyroRatePitchForNn, dt);
       }
 
-      // ===== NEURAL GAIN SCHEDULING (50 Hz) =====
-      // Distilled RL policy sets KP/KI/KD from pitch + filtered pitch rate.
-      if (nnGainEnabled()) {
+      // ===== IMU VELOCITY ESTIMATE (no wheel encoders) =====
+      // Forward specific force = calibrated accel X (g) + gravity term from
+      // the untrimmed pitch; leaky integrators inside speed_loop.cpp.
+      {
+        const float ax_g = (filtered_accelX - axBias) * axScale / ACCEL_SENSITIVITY;
+        if (motorsArmed) {
+          speedLoopUpdate(pitch, ax_g, dt);
+        } else {
+          speedLoopResetState();  // no drift while disarmed
+        }
+      }
+
+      // ===== NEURAL GAIN SCHEDULING + AUTO CALIBRATION (50 Hz) =====
+      // Distilled RL policy sets KP/KI/KD from pitch + filtered pitch rate;
+      // nn autotune / autotrim state machines step on the same 20 ms tick.
+      {
         static unsigned long lastNnMs = 0;
         unsigned long now = millis();
         if (now - lastNnMs >= 20) {
+          const float nn_dt = (now - lastNnMs) / 1000.0f;
           lastNnMs = now;
-          nnGainUpdate(filtered_pitch, nnGainRate());
+          if (nnGainEnabled()) nnGainUpdate(filtered_pitch, nnGainRate());
+          nnGainAutoStep(filtered_pitch, nnGainRate(), speedLoopSlow(), motorsArmed,
+                         nn_dt);
         }
       }
 
@@ -247,9 +264,11 @@ void controlLoopTask(void *pvParameters) {
       }
 
       // Rolling CSV telemetry for tuning (no-op unless "log on" was issued).
+      const float leanLog =
+          (nnGainEnabled() && speedLoopEnabled()) ? speedLoopLeanDeg() : 0.0f;
       csvLogSample(millis(), filtered_pitch, pitch_setpoint,
                    pidOutput_Left, pidOutput_Right,
-                   KP_Pitch, KI_Pitch, KD_Pitch);
+                   KP_Pitch, KI_Pitch, KD_Pitch, speedLoopXdot(), leanLog);
 
       loopTimeMs = millis() - loopStart;
       loopTimeUs = loopTimeMs * 1000UL;

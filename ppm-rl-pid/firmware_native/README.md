@@ -6,9 +6,25 @@ Linux, against minimal Arduino shims. Nothing under `firmware/` is ever
 modified.
 
 ```sh
-make test     # build + run test_core (PID) and test_nn (NN gain scheduler)
+make test     # build + run test_core (PID), test_nn (NN + autotune/autotrim),
+              # test_speed (IMU xdot + bridge speed law)
 make clean
 ```
+
+`test_speed.cpp` compiles the unmodified `src/control/speed_loop.cpp` and
+checks: gravity compensation (accel X = -sin(pitch) integrates to 0 at rest
+for +-10 deg), the leaky-integrator time constants (3 s fast / 20 s slow),
+the sign flip, the bridge lean/direct terms (`4.0*(0-xdot)` deg clamped +-5,
+`(scale/0.6)*0.3*(0-xdot)` PWM) against `ui_bridge.py`, the 1.5 m/s clamp,
+the pid_controller hooks (`pitchSetpoint + lean` and `+= direct`, only when
+NN + speed are on), and NVS persistence of `speed`/`on`/`sign`.
+
+`test_nn.cpp` also covers `nn autotune` (mocked wobble-vs-scale plant:
+accepts +10% steps until the 2.5x metric trip, saves the last good scale;
+abort on a fall restores the start scale without saving) and `nn autotrim`
+(mocked steady roll -> trim converges and is saved to `mpu6050`/`trim_pitch`,
+tip abort restores the start trim). Deferred NVS writes are flushed with
+`nnGainAutoService()`.
 
 `test_nn.cpp` compiles the unmodified `src/control/nn_gain.cpp` +
 `nn_gain_weights.h` (v3 bridge net) and checks: C forward pass vs the

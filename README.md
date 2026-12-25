@@ -73,6 +73,33 @@ The NN state is persisted in NVS (namespace `nn`): `nn on yes` / `nn off` /
 in `settings.h` are **on** with scale 1258 (`NN_DEFAULT_ENABLED`,
 `NN_DEFAULT_SCALE`). `nn reset` clears the saved keys.
 
+IMU speed loop (no encoders): `xdot` is estimated from the calibrated accel
+X minus the gravity component of the (untrimmed) pitch, through two leaky
+integrators (fast tau 3 s -> speed loop, slow tau 20 s -> autotrim),
+clamped +-1.5 m/s and reset while disarmed. With `nn on` + `speed on` the
+firmware applies the Gazebo bridge speed law with v_des = 0: a lean setpoint
+`clamp(4.0 * (0 - xdot), +-5 deg)` added to the pitch setpoint, and a direct
+wheel term `(scale/0.6) * 0.3 * (0 - xdot)` added to the pitch PID output
+(both limited by the NN output clamp). The manual PID path is untouched.
+`speed on/off`, `speed status`, `speed sign <+-1>` (flip if a forward push
+reads negative; NVS namespace `speed`, saved), `speed reset`; defaults in
+`settings.h` (`SPEED_DEFAULT_ENABLED`, `SPEED_DEFAULT_SIGN`). The CSV log
+gains `xdot_mps,lean_sp_deg` columns.
+
+On-robot auto calibration (both need NN on; autotrim also needs speed on;
+both persist to NVS):
+- `nn autotrim` - waits for armed + `|pitch| < 5 deg` for 2 s, then integrates
+  the slow xdot estimate into `trim_pitch` (`4.0 * xdotSlow / 2 s`, +-5 deg
+  from the start value). Saves when `|xdotSlow| < 0.03 m/s` for 3 s; restores
+  the start trim on `|pitch| > 8 deg` or disarm; 60 s wait timeout.
+- `nn autotune` - waits for armed + `|pitch| < 3 deg` for 1 s, records a 2 s
+  baseline (pitch std + pitch-rate RMS, floors 0.2 deg / 2 deg/s), then
+  raises the scale +10% every 1.5 s. Trips when a window exceeds 2.5x the
+  baseline or `|pitch| > 12 deg` -> restores the last good scale and saves
+  it; a fall/disarm restores the start scale without saving. Cap 2x start.
+- `nn auto status`, `nn auto stop` (cancel, restore start value). NVS saves
+  and result lines are deferred to `loop()` so the 1 kHz task never blocks.
+
 ## Web UI
 
 Dark HUD theme, four tabs. Served by the robot itself on port 80 —

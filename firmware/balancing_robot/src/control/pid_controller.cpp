@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include "pid_controller.h"
-#include "nn_gain.h"  // NN mode clamps + shared low-passed pitch rate
+#include "nn_gain.h"    // NN mode clamps + shared low-passed pitch rate
+#include "speed_loop.h"  // bridge speed loop: xdot lean + direct speed term
 
 // Definitions live here (were in balancing_robot.ino); externs in pid_controller.h
 float pidError_Pitch = 0.0f, pidIntegral_Pitch = 0.0f, pidOutput_Pitch = 0.0f;
@@ -50,8 +51,12 @@ float getAdaptiveRollD(float baseKd) {
 // ===== Update Dual PID Controller (PITCH + ROLL) =====
 void updateDualPID() {
   // ===== PITCH AXIS CONTROL (Forward/Backward Balance) =====
-  // Use FINAL angles (with trim applied) for PID error calculation
-  pidError_Pitch = pitch_setpoint - PITCH_ANGLE_FINAL_USED;
+  // Use FINAL angles (with trim applied) for PID error calculation.
+  // In NN mode the bridge speed loop adds its lean setpoint (xdot -> lean)
+  // on top of the stick setpoint: effective sp = pitch_setpoint + lean_sp.
+  const bool speedOn = nnGainEnabled() && speedLoopEnabled();
+  const float lean_sp = speedOn ? speedLoopLeanDeg() : 0.0f;
+  pidError_Pitch = (pitch_setpoint + lean_sp) - PITCH_ANGLE_FINAL_USED;
 
   // Add deadband to prevent oscillation when stopping
   if (abs(pidError_Pitch) < 0.0f) {
@@ -82,6 +87,10 @@ void updateDualPID() {
 
   // Pitch PID output (negated because pitch error sign is inverted compared to roll)
   pidOutput_Pitch = -(pTerm_Pitch + iTerm_Pitch + dTerm_Pitch);
+  if (speedOn) {
+    // Bridge direct speed term: linear += KV_SPEED * (v_des - xdot), v_des = 0.
+    pidOutput_Pitch += speedLoopDirectPwm();
+  }
   if (nnGainEnabled()) {
     // Bridge clamps the wheel command to +-V_LIMIT (0.8 m/s).
     const float outLimit = nnGainOutputLimit();

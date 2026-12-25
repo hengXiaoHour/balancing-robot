@@ -37,6 +37,11 @@
 #define NN_DEFAULT_ENABLED 1        // 1 = net active after boot (wheels up first!)
 #define NN_DEFAULT_SCALE 1258.0f    // PWM per bridge gain unit (KP* ~ 1000)
 
+// ===== IMU SPEED LOOP DEFAULTS (see src/control/speed_loop.h) =====
+// "speed on" / "speed off" / "speed sign <+-1>" persist in NVS ("speed").
+#define SPEED_DEFAULT_ENABLED 1     // 1 = IMU speed loop on (active only in NN mode)
+#define SPEED_DEFAULT_SIGN 1.0f     // +1 = accel X is forward (flip with "speed sign -1")
+
 // Roll axis seeds (roll output forced off on balancing robot)
 #define DEFAULT_KP_ROLL 8.0
 #define DEFAULT_KI_ROLL 0.2
