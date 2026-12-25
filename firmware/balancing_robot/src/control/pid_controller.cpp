@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include "pid_controller.h"
+#include "nn_gain.h"  // NN mode clamps + shared low-passed pitch rate
 
 // Definitions live here (were in balancing_robot.ino); externs in pid_controller.h
 float pidError_Pitch = 0.0f, pidIntegral_Pitch = 0.0f, pidOutput_Pitch = 0.0f;
@@ -65,17 +66,27 @@ void updateDualPID() {
   if (abs(pidError_Pitch) > 0.0f) {
     pidIntegral_Pitch += pidError_Pitch * dt;
   }
-  pidIntegral_Pitch = constrain(pidIntegral_Pitch, -500, 500);
+  // NN mode mirrors the bridge's integral clamp (+-50 deg*s, ui_bridge.py).
+  const float pitchIntegralLimit = nnGainEnabled() ? NN_INTEGRAL_LIMIT : 500.0f;
+  pidIntegral_Pitch = constrain(pidIntegral_Pitch, -pitchIntegralLimit,
+                                pitchIntegralLimit);
   float adaptive_KI_Pitch = getAdaptivePitchI(KI_Pitch);
   float iTerm_Pitch = adaptive_KI_Pitch * pidIntegral_Pitch;
 
-  // Pitch Derivative term using gyro Y rate
+  // Pitch Derivative term: gyro Y rate. In NN mode use the shared low-passed
+  // rate (same filter the net input sees - bridge RATE_LP 0.15 at 50 Hz).
   float gyroRate_Pitch = (-GYRO_PITCH_RATE_USED / 16.4f) - GYRO_PITCH_BIAS_USED;
+  float rateForDerivative = nnGainEnabled() ? nnGainRate() : gyroRate_Pitch;
   float adaptive_KD_Pitch = getAdaptivePitchD(KD_Pitch);
-  float dTerm_Pitch = -adaptive_KD_Pitch * gyroRate_Pitch;
+  float dTerm_Pitch = -adaptive_KD_Pitch * rateForDerivative;
 
   // Pitch PID output (negated because pitch error sign is inverted compared to roll)
   pidOutput_Pitch = -(pTerm_Pitch + iTerm_Pitch + dTerm_Pitch);
+  if (nnGainEnabled()) {
+    // Bridge clamps the wheel command to +-V_LIMIT (0.8 m/s).
+    const float outLimit = nnGainOutputLimit();
+    pidOutput_Pitch = constrain(pidOutput_Pitch, -outLimit, outLimit);
+  }
 
   // ===== ROLL AXIS CONTROL (Left/Right Balance) =====
   pidError_Roll = ROLL_ANGLE_FINAL_USED - roll_setpoint;  // NOTE: Inverted sign compared to pitch!

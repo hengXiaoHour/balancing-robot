@@ -56,11 +56,22 @@ pwm_left,pwm_right,kp,ki,kd`, 100 lines by default, `log rate <ms>` changes
 the period), `log save` persists it to NVS, and `log load` + `log dump`
 print it back after a reboot - copy the dump into a CSV to analyze the run.
 
-Neural gain scheduling: `nn on yes` lets the distilled RL policy set the
-pitch PID gains every 20 ms (2-16-16-3 MLP exported to `nn_gain_weights.h`
-by `ppm-rl-pid/export_nn.py`); `nn off` stops it, `nn status` shows the
-current gains, and `nn scale <f>` converts sim units to firmware units
-(default 71.5 = 4095 x pi/180, refine it by system identification).
+Neural gain scheduling: `nn on yes` lets the distilled RL policy
+(`distill_gainnet_bridge_v3.pt`, 2-16-16-3 MLP exported to
+`nn_gain_weights.h` by `ppm-rl-pid/export_nn.py`) set the pitch PID gains
+every 20 ms; `nn off` stops it and `nn status` shows the current gains.
+The net was trained on the Gazebo bridge law, so its raw gains are bridge
+units and one scale knob converts them to firmware PWM: `nn scale <f>`
+where f = KP* / 0.795 (KP* = the highest stable KP found on the robot by
+ramping PP to oscillation; default 1258 -> upright KP ~1000, the low end of
+the tested 1000-2000 band). In NN mode the firmware also mirrors the bridge:
+50 Hz pitch-rate low-pass (tau ~133 ms) shared by the net input and the D
+term, integral clamp +-50 deg*s, output clamp S*0.8/0.6. Trim the balance
+point (battery lean) to 0 deg before enabling - the net has no notion of it.
+The NN state is persisted in NVS (namespace `nn`): `nn on yes` / `nn off` /
+`nn scale <f>` are remembered across reboots, and the compile-time defaults
+in `settings.h` are **on** with scale 1258 (`NN_DEFAULT_ENABLED`,
+`NN_DEFAULT_SCALE`). `nn reset` clears the saved keys.
 
 ## Web UI
 

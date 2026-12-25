@@ -145,17 +145,22 @@ void controlLoopTask(void *pvParameters) {
         motorsActive = false;
       }
 
+      // ===== SHARED PITCH-RATE LOW-PASS (1 kHz) =====
+      // Same filter the bridge applies (RATE_LP 0.15 at 50 Hz, tau ~133 ms).
+      // In NN mode both the net input and the PID D term use this rate.
+      {
+        const float gyroRatePitchForNn = (-GYRO_PITCH_RATE_USED / 16.4f) - GYRO_PITCH_BIAS_USED;
+        nnGainFilterRate(gyroRatePitchForNn, dt);
+      }
+
       // ===== NEURAL GAIN SCHEDULING (50 Hz) =====
-      // Distilled RL policy sets KP/KI/KD from pitch + pitch rate.
+      // Distilled RL policy sets KP/KI/KD from pitch + filtered pitch rate.
       if (nnGainEnabled()) {
         static unsigned long lastNnMs = 0;
-        static float lastNnPitch = 0.0f;
         unsigned long now = millis();
         if (now - lastNnMs >= 20) {
-          float rateDps = (filtered_pitch - lastNnPitch) * 1000.0f / (now - lastNnMs);
-          lastNnPitch = filtered_pitch;
           lastNnMs = now;
-          nnGainUpdate(filtered_pitch, rateDps);
+          nnGainUpdate(filtered_pitch, nnGainRate());
         }
       }
 

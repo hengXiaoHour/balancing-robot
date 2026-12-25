@@ -28,11 +28,12 @@ typedef uint8_t byte;
 typedef bool boolean;
 
 // ===== math helpers (Arduino wmath) =====
-// abs() is provided as overloads instead of the Arduino macro so that including
-// <cmath>/<cstdlib> afterwards cannot break; overload resolution still picks the
-// exact float version, so abs(float) never truncates to int.
-inline float abs(float x) { return std::fabs(x); }
-inline double abs(double x) { return std::fabs(x); }
+// abs() comes from the std overload set (float/double/int ...) so that firmware
+// files which include <cmath> or <math.h> after <Arduino.h> still compile on
+// Linux: a second `using std::abs` (from libstdc++ math.h) is then a harmless
+// duplicate instead of a conflicting global overload.
+#include <math.h>
+using std::abs;
 
 #define constrain(amt, low, high) ((amt) < (low) ? (low) : ((amt) > (high) ? (high) : (amt)))
 #define sq(x) ((x) * (x))

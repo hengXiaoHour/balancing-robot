@@ -31,6 +31,12 @@
 #define DEFAULT_KI_PITCH 0.2
 #define DEFAULT_KD_PITCH 5.0
 
+// ===== NN GAIN SCHEDULER DEFAULTS (see src/control/nn_gain.h) =====
+// "nn on yes" / "nn off" / "nn scale <v>" persist in NVS (namespace "nn");
+// these values are used until the first save (or after "nn" keys are erased).
+#define NN_DEFAULT_ENABLED 1        // 1 = net active after boot (wheels up first!)
+#define NN_DEFAULT_SCALE 1258.0f    // PWM per bridge gain unit (KP* ~ 1000)
+
 // Roll axis seeds (roll output forced off on balancing robot)
 #define DEFAULT_KP_ROLL 8.0
 #define DEFAULT_KI_ROLL 0.2

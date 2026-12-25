@@ -6,9 +6,16 @@ Linux, against minimal Arduino shims. Nothing under `firmware/` is ever
 modified.
 
 ```sh
-make test     # build + run test_core
+make test     # build + run test_core (PID) and test_nn (NN gain scheduler)
 make clean
 ```
+
+`test_nn.cpp` compiles the unmodified `src/control/nn_gain.cpp` +
+`nn_gain_weights.h` (v3 bridge net) and checks: C forward pass vs the
+`ui_bridge.GainPolicy` goldens after the single firmware scale (raw gains are
+clamped to the bridge's NN_GAIN_LIMITS first), the 50 Hz pitch-rate low-pass
+(tau 133 ms, RATE_LP 0.15), the NN-mode integral clamp +-50 deg*s and output
+clamp `scale*0.8/0.6`, and that `nn off` leaves manual gains untouched.
 
 ## Layout
 
